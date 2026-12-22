@@ -11,9 +11,8 @@ defmodule Selecto.Repo.Cone.Compiler do
   @spec prepare(Cone.t(), map(), keyword()) :: {:ok, Plan.t()} | {:error, Selecto.Error.t()}
   def prepare(%Cone{} = cone, edit, opts \\ []) when is_map(edit) and is_list(opts) do
     session = Keyword.fetch!(opts, :session)
-    diff_opts = Keyword.put_new(opts, :registry, session.registry)
 
-    with {:ok, diff} <- Diff.diff(cone, edit, diff_opts) do
+    with {:ok, diff} <- Diff.diff(cone, edit, opts) do
       if diff.noop? do
         {:ok, %Plan{cone: cone, session: session, diff: diff, operation: nil, noop?: true}}
       else
@@ -124,19 +123,19 @@ defmodule Selecto.Repo.Cone.Compiler do
   defp maybe_row_revision(op, nil), do: op
   defp maybe_row_revision(op, token), do: SelectoUpdato.row_revision(op, token)
 
+  # By primary key only: the write may have changed a field the cone was found by.
+  # The session's tenant scope still applies.
   defp reload_cone(session, %Cone{} = cone) do
-    pk = cone.spec.primary_key
-
     query = %Query{
       session: session,
       domain_key: cone.domain_key,
       selected: reconstruct_selected(cone.spec),
-      filters: [{pk, cone.id} | strip_pk_filters(cone.query_filters, pk)]
+      filters: [{cone.spec.primary_key, cone.id}]
     }
 
     case Loader.load_cones(query) do
       {:ok, [fresh]} ->
-        {:ok, fresh}
+        {:ok, %{fresh | query_filters: cone.query_filters}}
 
       {:ok, []} ->
         Selecto.Repo.Error.error(:repo_record_not_found, "updated cone could not be reloaded")
@@ -188,11 +187,4 @@ defmodule Selecto.Repo.Cone.Compiler do
 
   defp join_path([], field), do: field
   defp join_path(prefix, field), do: Enum.join(prefix ++ [field], ".")
-
-  defp strip_pk_filters(filters, pk) do
-    Enum.reject(filters, fn
-      {field, _val} -> to_string(field) == pk
-      _ -> false
-    end)
-  end
 end

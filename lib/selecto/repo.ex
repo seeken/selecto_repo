@@ -14,7 +14,7 @@ defmodule Selecto.Repo do
   """
 
   alias Selecto.Repo.{Cone, Error, Plan, Query, Session}
-  alias Selecto.Repo.Cone.{Compiler, Loader}
+  alias Selecto.Repo.Cone.{Compiler, Diff, Loader}
 
   # Query composition ---------------------------------------------------------
 
@@ -133,11 +133,21 @@ defmodule Selecto.Repo do
 
   @doc """
   Creates a root row and optional owned child rows atomically in one transaction.
+
+  Each owned relationship takes a list of rows or a `%{create: rows}` map. Their
+  `bind_on_create` fields and `max_items` hold as they do for `update_cone/3`.
+
+  ## Options
+  - `:bind` - host-injected creation fields per relationship, e.g.
+    `%{shifts: %{shift_type_id: 3}}`
   """
-  @spec create_cone(Session.t(), atom() | String.t() | map(), map()) ::
+  @spec create_cone(Session.t(), atom() | String.t() | map(), map(), keyword()) ::
           {:ok, map()} | {:error, Selecto.Error.t()}
-  def create_cone(%Session{} = session, domain_key, attrs) when is_map(attrs) do
-    with {:ok, engine} <- Session.engine(session, domain_key),
+  def create_cone(%Session{} = session, domain_key, attrs, opts \\ [])
+      when is_map(attrs) and is_list(opts) do
+    with {:ok, domain} <- Session.fetch_domain(session, domain_key),
+         {:ok, engine} <- Session.engine(session, domain),
+         {:ok, attrs} <- Diff.prepare_create(domain, attrs, opts),
          {:ok, result} <-
            engine
            |> SelectoUpdato.new()

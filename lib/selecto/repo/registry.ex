@@ -145,6 +145,46 @@ defmodule Selecto.Repo.Registry do
     end
   end
 
+  @doc false
+  # The tenant column a domain declares, on its source or else in its write scope.
+  def tenant_field(domain) do
+    source = lenient_get(domain, :source)
+    tenant = domain |> lenient_get(:writes) |> lenient_get(:scope) |> lenient_get(:tenant)
+
+    # A tenant scope that names no field means Selecto's default tenant column.
+    lenient_get(source, :tenant_field) || lenient_get(tenant, :field) ||
+      lenient_get(tenant, :tenant_field) || if(tenant, do: :tenant_id)
+  end
+
+  defp lenient_get(map, key) when is_map(map),
+    do: Map.get(map, key) || Map.get(map, Atom.to_string(key))
+
+  defp lenient_get(_other, _key), do: nil
+
+  @doc false
+  # The domain as Selecto takes it. The cone diff enforces `bind_on_create` and
+  # `max_items`: Selecto's write contract refuses the first as an unknown key, and
+  # the second would make every preview need locked collection state.
+  def engine_domain(%{writes: %{relationships: %{} = relationships}} = domain) do
+    relationships =
+      Map.new(relationships, fn
+        {name, %{} = spec} ->
+          spec = Map.drop(spec, [:bind_on_create, :max_items])
+
+          case spec do
+            %{domain: %{} = child} -> {name, %{spec | domain: engine_domain(child)}}
+            _spec -> {name, spec}
+          end
+
+        other ->
+          other
+      end)
+
+    put_in(domain, [:writes, :relationships], relationships)
+  end
+
+  def engine_domain(domain), do: domain
+
   defp expand(raw, key, visiting) do
     if MapSet.member?(visiting, key) do
       Error.error(
@@ -199,10 +239,9 @@ defmodule Selecto.Repo.Registry do
             acc
             |> put_in([:source, :associations, rel], assoc_entry)
             |> update_in([:schemas], fn existing ->
-              existing
-              |> Kernel.||(%{})
-              |> Map.merge(Map.get(target_domain, :schemas, %{}))
-              |> Map.put(rel, schema_entry)
+              (existing || %{})
+              |> merge_schemas!(Map.get(target_domain, :schemas) || %{}, parent_key)
+              |> merge_schemas!(%{rel => schema_entry}, parent_key)
             end)
             |> update_in([:joins], &Map.put(&1 || %{}, rel, join_entry))
 
@@ -242,6 +281,10 @@ defmodule Selecto.Repo.Registry do
             write: %{modes: modes}
           }
 
+          # Kept on the relationship so that every level of a cone finds them.
+          rel_spec =
+            Map.merge(rel_spec, Map.new(Keyword.take(opts, [:bind_on_create, :max_items])))
+
           assoc_entry = %{
             queryable: rel,
             field: rel,
@@ -257,10 +300,9 @@ defmodule Selecto.Repo.Registry do
             acc
             |> put_in([:source, :associations, rel], assoc_entry)
             |> update_in([:schemas], fn existing ->
-              existing
-              |> Kernel.||(%{})
-              |> Map.merge(Map.get(child_domain, :schemas, %{}))
-              |> Map.put(rel, schema_entry)
+              (existing || %{})
+              |> merge_schemas!(Map.get(child_domain, :schemas) || %{}, parent_key)
+              |> merge_schemas!(%{rel => schema_entry}, parent_key)
             end)
             |> update_in([:joins], &Map.put(&1 || %{}, rel, join_entry))
             |> update_in([:writes], fn writes ->
@@ -288,9 +330,32 @@ defmodule Selecto.Repo.Registry do
       associations: Map.get(source, :associations, %{})
     }
     |> then(fn entry ->
-      if Map.has_key?(source, :tenant_field),
-        do: Map.put(entry, :tenant_field, source.tenant_field),
-        else: entry
+      case tenant_field(domain) do
+        nil -> entry
+        field -> Map.put(entry, :tenant_field, field)
+      end
+    end)
+  end
+
+  # Schemas are shared by the whole domain tree under their relationship name, so
+  # a second definition of a name would silently swap the table, tenant field and
+  # redactions of the first.
+  defp merge_schemas!(existing, added, parent_key) do
+    Enum.reduce(added, existing, fn {name, schema}, acc ->
+      case Enum.find(acc, fn {key, _schema} -> to_string(key) == to_string(name) end) do
+        nil ->
+          Map.put(acc, name, schema)
+
+        {_key, ^schema} ->
+          acc
+
+        {_key, other} ->
+          raise ArgumentError,
+                "conflicting schema definitions for relationship #{inspect(name)} reached from " <>
+                  "domain #{inspect(parent_key)}: it names both table " <>
+                  "#{inspect(Map.get(other, :source_table))} and table " <>
+                  "#{inspect(Map.get(schema, :source_table))}; give each relationship its own name"
+      end
     end)
   end
 

@@ -32,7 +32,8 @@ defmodule Selecto.Repo.Cone.Spec do
           raw_selects: [term()],
           rims: %{String.t() => rim_spec()},
           children: %{String.t() => child_spec()},
-          updatable_relationships: [String.t()]
+          updatable_relationships: [String.t()],
+          link_fields: [String.t()]
         }
 
   defstruct [
@@ -43,7 +44,9 @@ defmodule Selecto.Repo.Cone.Spec do
     raw_selects: [],
     rims: %{},
     children: %{},
-    updatable_relationships: []
+    updatable_relationships: [],
+    # Fields loaded only to group children under their row, and stripped afterwards.
+    link_fields: []
   ]
 
   @doc """
@@ -168,6 +171,12 @@ defmodule Selecto.Repo.Cone.Spec do
           do: Enum.uniq(grouped.root_fields),
           else: [pk | Enum.uniq(grouped.root_fields)]
 
+      link_fields =
+        children
+        |> Enum.map(fn {_name, child} -> child.parent_key end)
+        |> Enum.uniq()
+        |> Enum.reject(&(&1 in root_fields))
+
       updatable =
         children
         |> Enum.filter(fn {_k, c} -> c.writable? end)
@@ -178,7 +187,8 @@ defmodule Selecto.Repo.Cone.Spec do
        %__MODULE__{
          domain: domain,
          primary_key: pk,
-         root_fields: root_fields,
+         root_fields: root_fields ++ link_fields,
+         link_fields: link_fields,
          selected_root_fields: selected_root_set,
          raw_selects: grouped.raw_selects,
          rims: rims,
@@ -337,7 +347,12 @@ defmodule Selecto.Repo.Cone.Spec do
                   do: child_spec.root_fields,
                   else: [child_key_str | child_spec.root_fields]
 
-              child_spec = %{child_spec | root_fields: child_fields}
+              # The loader strips child_key itself, once it has grouped by it.
+              child_spec = %{
+                child_spec
+                | root_fields: child_fields,
+                  link_fields: List.delete(child_spec.link_fields, child_key_str)
+              }
 
               entry = %{
                 name: rel_name,

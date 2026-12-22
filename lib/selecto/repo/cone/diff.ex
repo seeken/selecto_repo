@@ -11,12 +11,13 @@ defmodule Selecto.Repo.Cone.Diff do
   - Omitting a baseline child from a flat list NEVER implicitly deletes
     (`:repo_child_omitted` unless `full_set: true` AND `:full_set` mode declared)
   - `append_only` relationships refuse `update` and `delete` (`:mode_append_only`)
-  - Host-bound `bind_on_create` fields fail closed if supplied by the client
+  - Host-bound `bind_on_create` fields fail closed if supplied by the client, and
+    `max_items` caps each collection, at every level and on cone creation too
   - Type-aware equality prevents phantom diffs on `"1.50"` vs `1.5` or `Decimal`
   - Unedited echoes produce a no-op diff (`noop?: true`)
   """
 
-  alias Selecto.Repo.{Cone, Error, Registry}
+  alias Selecto.Repo.{Cone, Error}
   alias Selecto.Repo.Cone.Spec
 
   @type child_delta :: %{
@@ -44,7 +45,6 @@ defmodule Selecto.Repo.Cone.Diff do
     relationship declares `:full_set` in `write.modes` and `:delete` in `allowed_ops`
   - `:bind` - host-injected creation fields per relationship, e.g.
     `%{shifts: %{shift_type_id: 3, attendee_id: 10}}`
-  - `:registry` - optional registry module (used for `bind_on_create` and `max_items`)
   """
   @spec diff(Cone.t(), map(), keyword()) :: {:ok, t()} | {:error, Selecto.Error.t()}
   def diff(%Cone{} = cone, edit, opts \\ []) when is_map(edit) and is_list(opts) do
@@ -59,7 +59,6 @@ defmodule Selecto.Repo.Cone.Diff do
              clean_edit,
              [],
              cone.child_revisions,
-             cone.domain_key,
              opts
            ) do
       noop? = map_size(root_changes) == 0 and map_size(child_deltas) == 0
@@ -71,6 +70,143 @@ defmodule Selecto.Repo.Cone.Diff do
          row_revision: token,
          noop?: noop?
        }}
+    end
+  end
+
+  @doc """
+  Check the owned children in the `attrs` of a new root row of `domain`, at every
+  level, and add the host's `:bind` values to them.
+
+  Refuses client values for `bind_on_create` fields and collections larger than
+  their `max_items`. A relationship takes a list of rows or a `%{create: rows}`
+  map (a single row for cardinality `:one`); any other shape is refused.
+  """
+  @spec prepare_create(map(), map(), keyword()) :: {:ok, map()} | {:error, Selecto.Error.t()}
+  def prepare_create(domain, attrs, opts \\ []) when is_map(attrs) and is_list(opts),
+    do: prepare_create_row(domain, attrs, [], opts)
+
+  defp prepare_create_row(domain, attrs, path, opts) do
+    relationships = get_in(domain, [:writes, :relationships]) || %{}
+    names = Enum.map(Map.keys(attrs), &to_string/1)
+
+    Enum.reduce_while(attrs, {:ok, attrs}, fn {key, value}, {:ok, acc} ->
+      name = to_string(key)
+
+      case Spec.find_by_string_key(relationships, name) do
+        %{} = rel_spec ->
+          with :ok <- check_named_once(names, name, path),
+               {:ok, prepared} <-
+                 prepare_create_collection(rel_spec, name, value, path ++ [name], opts) do
+            {:cont, {:ok, Map.put(acc, key, prepared)}}
+          else
+            {:error, _} = err -> {:halt, err}
+          end
+
+        nil ->
+          {:cont, {:ok, acc}}
+      end
+    end)
+  end
+
+  defp check_named_once(names, name, path) do
+    if Enum.count(names, &(&1 == name)) == 1 do
+      :ok
+    else
+      Error.error(:repo_invalid_argument, "relationship '#{name}' is given more than once", %{
+        relationship: name,
+        path: path
+      })
+    end
+  end
+
+  defp prepare_create_collection(rel_spec, name, value, path, opts) do
+    case created_rows(value, Map.get(rel_spec, :cardinality, :many)) do
+      {:ok, rows, rewrap} ->
+        bound_fields = resolve_bound_on_create(rel_spec, name, opts)
+        host_binds = resolve_host_binds(name, opts)
+        child_domain = Map.get(rel_spec, :domain) || %{}
+
+        with :ok <- check_max_items(rel_spec, name, length(rows), path),
+             {:ok, prepared} <-
+               map_ok(rows, fn row ->
+                 row = Map.new(row, fn {k, v} -> {to_string(k), v} end)
+
+                 with :ok <- check_not_bound(row, bound_fields, name, path),
+                      {:ok, row} <- prepare_create_row(child_domain, row, path, opts) do
+                   {:ok, Map.merge(row, host_binds)}
+                 end
+               end) do
+          {:ok, rewrap.(prepared)}
+        end
+
+      :error ->
+        Error.error(
+          :repo_invalid_argument,
+          "new children in '#{name}' must be a list of maps or a %{create: [...]} map",
+          %{relationship: name, path: path}
+        )
+    end
+  end
+
+  # The rows a relationship value creates, and how to put them back in its shape.
+  defp created_rows(rows, _cardinality) when is_list(rows) do
+    if Enum.all?(rows, &created_row?/1), do: {:ok, rows, & &1}, else: :error
+  end
+
+  defp created_rows(%{} = value, cardinality) when not is_struct(value) do
+    case Map.to_list(value) do
+      [{key, rows}] when key in [:create, "create"] and is_list(rows) ->
+        with {:ok, rows, _rewrap} <- created_rows(rows, cardinality),
+             do: {:ok, rows, &%{key => &1}}
+
+      _ ->
+        if cardinality in [:one, "one"] and created_row?(value) and not wrapped?(value),
+          do: {:ok, [value], &hd/1},
+          else: :error
+    end
+  end
+
+  defp created_rows(nil, cardinality) when cardinality in [:one, "one"],
+    do: {:ok, [], fn [] -> nil end}
+
+  defp created_rows(_value, _cardinality), do: :error
+
+  # Keys by which Selecto takes a single map for a wrapper around the row, whose
+  # fields would then go unchecked.
+  @wrapper_keys ~w(mode value items set create update delete upsert link unlink)
+
+  defp wrapped?(value), do: Enum.any?(Map.keys(value), &(to_string(&1) in @wrapper_keys))
+
+  # `$operation` marks a wrapper around a row, which would hide the row's fields.
+  defp created_row?(row) when is_map(row) and not is_struct(row),
+    do: not Enum.any?(Map.keys(row), &(to_string(&1) == "$operation"))
+
+  defp created_row?(_row), do: false
+
+  defp map_ok(items, fun) do
+    Enum.reduce_while(items, {:ok, []}, fn item, {:ok, acc} ->
+      case fun.(item) do
+        {:ok, mapped} -> {:cont, {:ok, [mapped | acc]}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, mapped} -> {:ok, Enum.reverse(mapped)}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp check_not_bound(row, bound_fields, rel_name, path) do
+    case Enum.find(bound_fields, &Map.has_key?(row, &1)) do
+      nil ->
+        :ok
+
+      field ->
+        Error.error(
+          :repo_field_not_updatable,
+          "field '#{field}' is host-bound on new '#{rel_name}' rows and cannot be supplied by the client",
+          %{field: field, relationship: rel_name, reason: :host_bound_field, path: path}
+        )
     end
   end
 
@@ -108,7 +244,7 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp diff_node(domain, %Spec{} = spec, baseline, edit_map, path, child_revs, domain_key, opts) do
+  defp diff_node(domain, %Spec{} = spec, baseline, edit_map, path, child_revs, opts) do
     pk = spec.primary_key
     tenant_field = tenant_field_name(domain)
     source_fields = domain.source.fields |> Enum.map(&to_string/1) |> MapSet.new()
@@ -169,7 +305,6 @@ defmodule Selecto.Repo.Cone.Diff do
                  val,
                  path ++ [key],
                  child_revs,
-                 domain_key,
                  opts
                ) do
             {:ok, nil} -> {:cont, {:ok, {scalars, kids}}}
@@ -234,7 +369,7 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp diff_child_collection(child_cfg, baseline_rows, input, path, child_revs, domain_key, opts) do
+  defp diff_child_collection(child_cfg, baseline_rows, input, path, child_revs, opts) do
     rel_name = child_cfg.name
 
     cond do
@@ -246,10 +381,10 @@ defmodule Selecto.Repo.Cone.Diff do
         )
 
       is_map(input) ->
-        diff_wrapped_delta(child_cfg, baseline_rows, input, path, child_revs, domain_key, opts)
+        diff_wrapped_delta(child_cfg, baseline_rows, input, path, child_revs, opts)
 
       is_list(input) ->
-        diff_flat_list(child_cfg, baseline_rows, input, path, child_revs, domain_key, opts)
+        diff_flat_list(child_cfg, baseline_rows, input, path, child_revs, opts)
 
       true ->
         Error.error(
@@ -260,7 +395,7 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp diff_wrapped_delta(child_cfg, baseline_rows, input, path, child_revs, domain_key, opts) do
+  defp diff_wrapped_delta(child_cfg, baseline_rows, input, path, child_revs, opts) do
     rel_name = child_cfg.name
     allowed_keys = MapSet.new(["create", "update", "delete"])
     unknown = input |> Map.keys() |> Enum.reject(&MapSet.member?(allowed_keys, &1))
@@ -291,14 +426,13 @@ defmodule Selecto.Repo.Cone.Diff do
           deletes,
           path,
           child_revs,
-          domain_key,
           opts
         )
       end
     end
   end
 
-  defp diff_flat_list(child_cfg, baseline_rows, items, path, child_revs, domain_key, opts) do
+  defp diff_flat_list(child_cfg, baseline_rows, items, path, child_revs, opts) do
     pk = child_cfg.spec.primary_key
     rel_name = child_cfg.name
     modes = relationship_modes(child_cfg.rel_spec)
@@ -306,7 +440,7 @@ defmodule Selecto.Repo.Cone.Diff do
 
     baseline_by_id = Map.new(baseline_rows, &{canonical_id(Map.get(&1, pk)), &1})
 
-    {creates, updates, seen_ids} =
+    classified =
       Enum.reduce_while(items, {:ok, {[], [], MapSet.new()}}, fn item,
                                                                  {:ok, {c_acc, u_acc, seen}} ->
         if not is_map(item) do
@@ -346,16 +480,12 @@ defmodule Selecto.Repo.Cone.Diff do
           end
         end
       end)
-      |> case do
-        {:ok, res} -> res
-        {:error, _} = err -> {:error, err}
-      end
 
-    case {creates, updates} do
-      {{:error, err}, _} ->
+    case classified do
+      {:error, _} = err ->
         err
 
-      _ ->
+      {:ok, {creates, updates, seen_ids}} ->
         missing_ids =
           baseline_rows
           |> Enum.map(&Map.get(&1, pk))
@@ -389,7 +519,6 @@ defmodule Selecto.Repo.Cone.Diff do
               deletes,
               path,
               child_revs,
-              domain_key,
               opts
             )
         end
@@ -404,7 +533,6 @@ defmodule Selecto.Repo.Cone.Diff do
          deletes,
          path,
          child_revs,
-         domain_key,
          opts
        ) do
     rel_name = child_cfg.name
@@ -415,7 +543,7 @@ defmodule Selecto.Repo.Cone.Diff do
     baseline_by_id = Map.new(baseline_rows, &{canonical_id(Map.get(&1, pk)), &1})
 
     with {:ok, compiled_creates} <-
-           compile_creates(child_cfg, creates, allowed_ops, path, domain_key, opts),
+           compile_creates(child_cfg, creates, allowed_ops, path, opts),
          {:ok, compiled_updates} <-
            compile_updates(
              child_cfg,
@@ -425,7 +553,6 @@ defmodule Selecto.Repo.Cone.Diff do
              append_only_only?,
              path,
              child_revs,
-             domain_key,
              opts
            ),
          {:ok, compiled_deletes} <-
@@ -440,11 +567,10 @@ defmodule Selecto.Repo.Cone.Diff do
            ),
          :ok <-
            check_max_items(
-             domain_key,
+             child_cfg.rel_spec,
              rel_name,
              length(baseline_rows) + length(compiled_creates) - length(compiled_deletes),
-             path,
-             opts
+             path
            ) do
       if compiled_creates == [] and compiled_updates == [] and compiled_deletes == [] do
         {:ok, nil}
@@ -459,9 +585,9 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp compile_creates(_child_cfg, [], _allowed_ops, _path, _domain_key, _opts), do: {:ok, []}
+  defp compile_creates(_child_cfg, [], _allowed_ops, _path, _opts), do: {:ok, []}
 
-  defp compile_creates(child_cfg, creates, allowed_ops, path, domain_key, opts) do
+  defp compile_creates(child_cfg, creates, allowed_ops, path, opts) do
     rel_name = child_cfg.name
 
     if :insert not in allowed_ops do
@@ -477,7 +603,7 @@ defmodule Selecto.Repo.Cone.Diff do
       write_fields = get_in(child_domain, [:writes, :fields]) || %{}
       source_fields = child_domain.source.fields |> Enum.map(&to_string/1) |> MapSet.new()
       assocs = get_in(child_domain, [:source, :associations]) || %{}
-      bound_fields = resolve_bound_on_create(domain_key, rel_name, opts)
+      bound_fields = resolve_bound_on_create(child_cfg.rel_spec, rel_name, opts)
       host_binds = resolve_host_binds(rel_name, opts)
 
       Enum.reduce_while(creates, {:ok, []}, fn item, {:ok, acc} ->
@@ -524,17 +650,10 @@ defmodule Selecto.Repo.Cone.Diff do
        ) do
     rel_name = child_cfg.name
 
-    with :ok <-
+    with :ok <- check_not_bound(item, bound_fields, rel_name, path),
+         :ok <-
            Enum.reduce_while(item, :ok, fn {k, _v}, :ok ->
              cond do
-               k in bound_fields ->
-                 {:halt,
-                  Error.error(
-                    :repo_field_not_updatable,
-                    "field '#{k}' is host-bound on new '#{rel_name}' rows and cannot be supplied by the client",
-                    %{field: k, relationship: rel_name, reason: :host_bound_field, path: path}
-                  )}
-
                k == child_key ->
                  {:halt,
                   Error.error(
@@ -595,7 +714,6 @@ defmodule Selecto.Repo.Cone.Diff do
          _append_only_only?,
          _path,
          _child_revs,
-         _domain_key,
          _opts
        ),
        do: {:ok, []}
@@ -608,7 +726,6 @@ defmodule Selecto.Repo.Cone.Diff do
          append_only_only?,
          path,
          child_revs,
-         domain_key,
          opts
        ) do
     rel_name = child_cfg.name
@@ -655,7 +772,9 @@ defmodule Selecto.Repo.Cone.Diff do
         true ->
           base_row = Map.fetch!(baseline_by_id, cid)
           {supplied_rev, clean_item} = pop_revision(item)
-          expected_rev = Map.get(child_revs, {path, id})
+          # The loaded id, whose type the revisions are keyed by and the write needs.
+          loaded_id = Map.get(base_row, pk)
+          expected_rev = Map.get(child_revs, {path, loaded_id})
 
           cond do
             not is_nil(supplied_rev) and not is_nil(expected_rev) and supplied_rev != expected_rev ->
@@ -684,10 +803,9 @@ defmodule Selecto.Repo.Cone.Diff do
                      child_cfg.domain,
                      child_cfg.spec,
                      base_row,
-                     Map.delete(clean_item, child_key),
+                     Map.drop(clean_item, [child_key, pk]),
                      path,
                      child_revs,
-                     domain_key,
                      opts
                    ) do
                 {:ok, scalars, nested_kids} ->
@@ -715,7 +833,8 @@ defmodule Selecto.Repo.Cone.Diff do
                         entry =
                           scalars
                           |> Map.merge(nested_kids)
-                          |> Map.put(pk, id)
+                          |> Map.put(pk, loaded_id)
+                          |> put_revision(child_cfg.domain, supplied_rev || expected_rev)
 
                         {:cont, {:ok, {acc ++ [entry], MapSet.put(seen, cid)}}}
                     end
@@ -784,7 +903,8 @@ defmodule Selecto.Repo.Cone.Diff do
             end
 
           cid = canonical_id(id)
-          expected_rev = Map.get(child_revs, {path, id})
+          loaded_id = baseline_by_id |> Map.get(cid, %{}) |> Map.get(pk)
+          expected_rev = Map.get(child_revs, {path, loaded_id})
 
           cond do
             is_nil(id) ->
@@ -820,7 +940,10 @@ defmodule Selecto.Repo.Cone.Diff do
                )}
 
             true ->
-              {:cont, {:ok, {acc ++ [%{pk => id}], MapSet.put(seen, cid)}}}
+              entry =
+                put_revision(%{pk => loaded_id}, child_cfg.domain, supplied_rev || expected_rev)
+
+              {:cont, {:ok, {acc ++ [entry], MapSet.put(seen, cid)}}}
           end
         end)
         |> case do
@@ -830,12 +953,16 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp check_max_items(domain_key, rel_name, final_count, path, opts) do
-    registry = Keyword.get(opts, :registry)
+  # A child write is checked against the revision its cone was loaded with, as the
+  # root is. Selecto refuses a revision on a domain that declares none.
+  defp put_revision(entry, domain, revision) do
+    if is_nil(revision) or not is_map(get_in(domain, [:writes, :row_revision])),
+      do: entry,
+      else: Map.put(entry, "$row_revision", revision)
+  end
 
-    max =
-      if is_atom(registry) and not is_nil(registry),
-        do: Registry.max_items(registry, domain_key, rel_name)
+  defp check_max_items(rel_spec, rel_name, final_count, path) do
+    max = Map.get(rel_spec, :max_items)
 
     if is_integer(max) and final_count > max do
       Error.error(
@@ -848,23 +975,9 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp resolve_bound_on_create(domain_key, rel_name, opts) do
-    from_registry =
-      case Keyword.get(opts, :registry) do
-        mod when is_atom(mod) and not is_nil(mod) ->
-          Registry.bind_on_create(mod, domain_key, rel_name)
-
-        _ ->
-          []
-      end
-
-    from_opts =
-      opts
-      |> Keyword.get(:bind, %{})
-      |> fetch_rel_map(rel_name)
-      |> Map.keys()
-
-    Enum.uniq(from_registry ++ from_opts)
+  defp resolve_bound_on_create(rel_spec, rel_name, opts) do
+    declared = rel_spec |> Map.get(:bind_on_create) |> List.wrap() |> Enum.map(&to_string/1)
+    Enum.uniq(declared ++ Map.keys(resolve_host_binds(rel_name, opts)))
   end
 
   defp resolve_host_binds(rel_name, opts) do
@@ -998,7 +1111,10 @@ defmodule Selecto.Repo.Cone.Diff do
 
   defp maps_equal?(_, _), do: false
 
+  # An id compares by its text, so 10 and "10" are the same child.
   defp canonical_id(nil), do: nil
+  defp canonical_id(v) when is_list(v) or is_tuple(v), do: {:invalid, v}
+  defp canonical_id(%{} = v) when not is_struct(v), do: {:invalid, v}
   defp canonical_id(v), do: to_string(v)
 
   defp stringify_keys(%Decimal{} = d), do: d

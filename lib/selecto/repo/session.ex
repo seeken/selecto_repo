@@ -9,6 +9,9 @@ defmodule Selecto.Repo.Session do
 
   alias Selecto.Repo.{Error, Registry}
 
+  # `tx_engine` holds the connection as well.
+  @derive {Inspect, except: [:connection, :opts, :tx_engine]}
+
   @type t :: %__MODULE__{
           registry: module() | nil,
           adapter: module(),
@@ -34,7 +37,9 @@ defmodule Selecto.Repo.Session do
   Create a tenant-scoped session.
 
   Fails closed with `:repo_missing_tenant` unless a valid `:tenant` context is
-  supplied or `unscoped: true` is explicitly passed.
+  supplied or `unscoped: true` is explicitly passed. A context is a tenant id
+  (an integer or nonblank string), or a map that binds at least one of a
+  `tenant_id`, a `prefix`, or a non-empty list of `required_filters`.
   """
   @spec new(keyword()) :: {:ok, t()} | {:error, Selecto.Error.t()}
   def new(opts) when is_list(opts) do
@@ -100,14 +105,17 @@ defmodule Selecto.Repo.Session do
   @doc """
   Configures a `%Selecto{}` engine for `domain_or_key` bound to this session's
   tenant scope and active transaction (via `Selecto.join_transaction/2`).
+
+  A tenant session refuses, with `:missing_tenant_scope`, a domain whose root
+  declares no tenant field but whose associations reach a tenant-owned schema:
+  nothing on that root could limit the joined rows to the tenant.
   """
   @spec engine(t(), atom() | String.t() | map()) ::
           {:ok, Selecto.t()} | {:error, Selecto.Error.t()}
   def engine(%__MODULE__{} = session, domain_or_key) do
     with {:ok, domain} <- fetch_domain(session, domain_or_key),
-         {:ok, base} <- configure_engine(session, domain) do
-      scoped = apply_tenant(base, session)
-
+         {:ok, base} <- configure_engine(session, domain),
+         {:ok, scoped} <- apply_tenant(base, session) do
       case session.tx_engine do
         nil -> {:ok, scoped}
         tx_engine -> Selecto.join_transaction(scoped, tx_engine)
@@ -152,44 +160,117 @@ defmodule Selecto.Repo.Session do
 
   defp configure_engine(session, domain) do
     Selecto.configure(
-      domain,
+      Registry.engine_domain(domain),
       session.connection,
       Keyword.put(session.opts, :adapter, session.adapter)
     )
   end
 
-  defp apply_tenant(selecto, %__MODULE__{unscoped?: true}), do: selecto
+  defp apply_tenant(selecto, %__MODULE__{unscoped?: true}), do: {:ok, selecto}
 
   defp apply_tenant(selecto, %__MODULE__{tenant: tenant}) when is_map(tenant) do
-    if has_tenant_field?(selecto.domain) do
-      Selecto.with_tenant(selecto, tenant)
-    else
-      selecto
+    cond do
+      has_tenant_field?(selecto.domain) ->
+        {:ok, Selecto.with_tenant(selecto, tenant)}
+
+      # A prefix routes every relation to the tenant's own schema. Without one,
+      # an untenanted root has no column that could limit what it joins.
+      is_nil(bound_prefix(tenant)) and reaches_tenant_schema?(selecto.domain) ->
+        Error.error(
+          :missing_tenant_scope,
+          "domain #{inspect(Map.get(selecto.domain, :name))} declares no tenant field but reaches " <>
+            "a tenant-owned schema; declare source.tenant_field on it or use an unscoped session",
+          %{reason: :tenant_schema_reached_from_untenanted_root}
+        )
+
+      true ->
+        {:ok, apply_shared_scope(selecto, tenant)}
     end
   end
 
-  defp has_tenant_field?(domain) do
-    source = Map.get(domain, :source) || Map.get(domain, "source") || %{}
-    writes = Map.get(domain, :writes) || Map.get(domain, "writes") || %{}
-    scope = Map.get(writes, :scope) || Map.get(writes, "scope") || %{}
-
-    not is_nil(Map.get(source, :tenant_field) || Map.get(source, "tenant_field")) or
-      not is_nil(Map.get(scope, :tenant) || Map.get(scope, "tenant"))
+  defp apply_tenant(_selecto, %__MODULE__{}) do
+    Error.error(:missing_tenant_scope, "session has no tenant context and is not unscoped")
   end
 
-  defp normalize_tenant(nil), do: nil
-  defp normalize_tenant(""), do: nil
+  # A shared root has no tenant column for the tenant id, but the prefix and the
+  # required filters of a trusted context still bound it.
+  defp apply_shared_scope(selecto, tenant) do
+    scope =
+      %{prefix: bound_prefix(tenant), required_filters: bound_filters(tenant)}
+      |> Map.reject(fn {_key, value} -> value in [nil, []] end)
 
-  defp normalize_tenant(%{tenant_id: id} = map) when not is_nil(id) and id != "", do: map
+    if scope == %{}, do: selecto, else: Selecto.with_tenant(selecto, scope)
+  end
 
-  defp normalize_tenant(%{"tenant_id" => id} = map) when not is_nil(id) and id != "",
-    do: Map.put(map, :tenant_id, id)
+  defp has_tenant_field?(domain), do: not is_nil(Registry.tenant_field(domain))
 
-  defp normalize_tenant(%{} = map) when map_size(map) == 0, do: nil
-  defp normalize_tenant(%{} = map), do: map
+  defp reaches_tenant_schema?(domain) do
+    source = Map.get(domain, :source) || Map.get(domain, "source") || %{}
+    schemas = Map.get(domain, :schemas) || Map.get(domain, "schemas") || %{}
 
-  defp normalize_tenant(scalar) when is_integer(scalar) or is_binary(scalar),
-    do: %{tenant_id: scalar}
+    # Schemas are looked up by name, as Selecto itself resolves `queryable`.
+    schemas = Map.new(schemas, fn {name, schema} -> {to_string(name), schema} end)
+    tenant_schema_reached?(associated(source), schemas, MapSet.new())
+  end
 
-  defp normalize_tenant(_other), do: nil
+  defp tenant_schema_reached?([], _schemas, _seen), do: false
+
+  defp tenant_schema_reached?([name | rest], schemas, seen) do
+    schema = Map.get(schemas, name) || %{}
+
+    cond do
+      MapSet.member?(seen, name) -> tenant_schema_reached?(rest, schemas, seen)
+      not is_nil(Registry.tenant_field(%{source: schema})) -> true
+      true -> tenant_schema_reached?(associated(schema) ++ rest, schemas, MapSet.put(seen, name))
+    end
+  end
+
+  defp associated(relation) do
+    associations = Map.get(relation, :associations) || Map.get(relation, "associations") || %{}
+
+    for {name, association} <- associations do
+      to_string(Map.get(association, :queryable) || Map.get(association, "queryable") || name)
+    end
+  end
+
+  # Keeps only contexts that bind something: a map that merely names a user, or
+  # whose tenant id is nil, would leave every query unlimited.
+  defp normalize_tenant(%Decimal{} = id), do: %{tenant_id: id}
+  defp normalize_tenant(%_struct{}), do: nil
+
+  defp normalize_tenant(%{} = map) do
+    id = context_value(map, :tenant_id)
+
+    cond do
+      tenant_id?(id) -> Map.put(map, :tenant_id, id)
+      not is_nil(id) and not blank?(id) -> nil
+      bound_prefix(map) || bound_filters(map) != [] -> Map.drop(map, [:tenant_id, "tenant_id"])
+      true -> nil
+    end
+  end
+
+  defp normalize_tenant(scalar), do: if(tenant_id?(scalar), do: %{tenant_id: scalar})
+
+  defp tenant_id?(id) when is_binary(id), do: not blank?(id)
+  defp tenant_id?(id) when is_atom(id), do: not is_nil(id) and not is_boolean(id)
+  defp tenant_id?(%Decimal{}), do: true
+  defp tenant_id?(id), do: is_integer(id)
+
+  defp blank?(value), do: is_binary(value) and String.trim(value) == ""
+
+  defp bound_prefix(tenant) do
+    prefix = context_value(tenant, :prefix)
+    if is_binary(prefix) and not blank?(prefix), do: prefix
+  end
+
+  defp bound_filters(tenant) do
+    tenant |> context_value(:required_filters) |> List.wrap() |> Enum.filter(&is_tuple/1)
+  end
+
+  defp context_value(map, key) do
+    case Map.get(map, key) do
+      nil -> Map.get(map, Atom.to_string(key))
+      value -> value
+    end
+  end
 end

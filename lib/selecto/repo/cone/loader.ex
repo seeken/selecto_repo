@@ -141,8 +141,7 @@ defmodule Selecto.Repo.Cone.Loader do
     end)
     |> case do
       {:ok, {final_parents, final_crevs}} ->
-        # Strip synthetic parent_key only if not primary_key and not requested
-        cleaned = strip_synthetic_root_keys(final_parents, spec)
+        cleaned = Enum.map(final_parents, &Map.drop(&1, spec.link_fields))
         {:ok, {cleaned, revs, final_crevs}}
 
       {:error, _} = err ->
@@ -294,8 +293,6 @@ defmodule Selecto.Repo.Cone.Loader do
       _nested, acc -> acc
     end)
   end
-
-  defp strip_synthetic_root_keys(rows, _spec), do: rows
 
   defp raw_alias({:as, _expr, alias_name}, _idx), do: to_string(alias_name)
   defp raw_alias({:field, _expr, alias_name}, _idx), do: to_string(alias_name)
