@@ -6,11 +6,17 @@ defmodule Selecto.Repo.Cone.Loader do
   Level 0 queries the root table plus all selected to-one rims in a single SQL
   statement (capturing `row_revisions` atomically when declared). Each selected
   to-many child relationship loads in a single batched `IN` query per depth
-  level — zero N+1 queries.
+  level — zero N+1 queries. A relationship whose association says more than which
+  keys match, such as a fixed `where`, takes one query more per level: the
+  association itself picks the children of each parent.
+
+  Columns that only link rows are kept under `{:link, field}` and are never output.
   """
 
   alias Selecto.Repo.{Cone, Query, Session}
   alias Selecto.Repo.Cone.Spec
+
+  @type row :: %{(String.t() | {:link, String.t()}) => term()}
 
   @spec load_rows(Query.t()) :: {:ok, [map()]} | {:error, Selecto.Error.t()}
   def load_rows(%Query{} = query) do
@@ -18,7 +24,7 @@ defmodule Selecto.Repo.Cone.Loader do
          {:ok, spec} <- Spec.build(domain, query, :rows),
          {:ok, {items, _revs, _child_revs}} <-
            fetch_level(query.session, domain, spec, query, :rows) do
-      {:ok, items}
+      {:ok, Enum.map(items, &output/1)}
     end
   end
 
@@ -30,6 +36,7 @@ defmodule Selecto.Repo.Cone.Loader do
            fetch_level(query.session, domain, spec, query, :cone) do
       cones =
         items
+        |> Enum.map(&output/1)
         |> Enum.with_index()
         |> Enum.map(fn {item, idx} ->
           id = Map.get(item, spec.primary_key)
@@ -62,7 +69,7 @@ defmodule Selecto.Repo.Cone.Loader do
         engine
         |> Selecto.select(select_exprs)
         |> apply_filters(query.filters)
-        |> apply_group_by(query.group_by)
+        |> apply_group_by(spec.group_by)
         |> apply_orders(query.orders)
         |> apply_limit(query.limit)
         |> apply_offset(query.offset)
@@ -79,57 +86,39 @@ defmodule Selecto.Repo.Cone.Loader do
 
       with {:ok, {raw_rows, _columns, _aliases}, metadata} <- exec_result do
         revs = Map.get(metadata, :row_revisions, [])
-        parents = Enum.map(raw_rows, &hydrate_row(&1, col_plan))
+        parents = Enum.map(raw_rows, &hydrate_row(&1, col_plan, spec))
         load_children_recursive(session, parents, revs, spec, mode)
       end
     end
   end
 
-  defp load_children_recursive(_session, [], revs, _spec, _mode),
-    do: {:ok, {[], revs, []}}
-
-  defp load_children_recursive(_session, parents, revs, %Spec{children: children}, _mode)
-       when map_size(children) == 0 do
-    {:ok, {parents, revs, List.duplicate(%{}, length(parents))}}
-  end
-
-  defp load_children_recursive(session, parents, revs, %Spec{children: children} = spec, mode) do
+  defp load_children_recursive(session, parents, revs, %Spec{} = spec, mode) do
     init_child_revs = List.duplicate(%{}, length(parents))
 
-    children
+    spec.children
     |> Enum.sort_by(fn {name, _} -> name end)
     |> Enum.reduce_while({:ok, {parents, init_child_revs}}, fn {rel_name, child_cfg},
                                                                {:ok, {acc_parents, acc_crevs}} ->
-      parent_key = child_cfg.parent_key
-      child_key = child_cfg.child_key
-
       parent_ids =
         acc_parents
-        |> Enum.map(&Map.get(&1, parent_key))
+        |> Enum.map(&column(&1, spec, child_cfg.parent_key))
         |> Enum.reject(&is_nil/1)
         |> Enum.uniq()
 
-      case fetch_children_batch(session, child_cfg, parent_ids, mode) do
-        {:ok, {grouped_rows, grouped_revs}} ->
+      case fetch_children_batch(session, spec, child_cfg, parent_ids, mode) do
+        {:ok, children_by_parent} ->
           {next_parents, next_crevs} =
             acc_parents
             |> Enum.zip(acc_crevs)
-            |> Enum.map(fn {parent, crev_map} ->
-              pid = Map.get(parent, parent_key)
-              kid_rows = Map.get(grouped_rows, pid, [])
+            |> Enum.map(fn {parent, crevs} ->
+              children =
+                Map.get(children_by_parent, column(parent, spec, child_cfg.parent_key), [])
 
-              # Strip synthetic child_key if not explicitly requested by caller
-              cleaned_kids =
-                if MapSet.member?(child_cfg.spec.selected_root_fields, child_key) or
-                     child_key == child_cfg.spec.primary_key do
-                  kid_rows
-                else
-                  Enum.map(kid_rows, &Map.delete(&1, child_key))
-                end
+              {rows, revs} = Enum.unzip(children)
+              child_revs = revs |> Enum.reduce(%{}, &Map.merge(&2, &1))
 
-              kid_rev_entries = Map.get(grouped_revs, pid, %{})
-              merged_crevs = Map.merge(crev_map, prefix_rev_keys(rel_name, kid_rev_entries))
-              {Map.put(parent, rel_name, cleaned_kids), merged_crevs}
+              {Map.put(parent, rel_name, rows),
+               Map.merge(crevs, prefix_rev_keys(rel_name, child_revs))}
             end)
             |> Enum.unzip()
 
@@ -140,165 +129,153 @@ defmodule Selecto.Repo.Cone.Loader do
       end
     end)
     |> case do
-      {:ok, {final_parents, final_crevs}} ->
-        cleaned = Enum.map(final_parents, &Map.drop(&1, spec.link_fields))
-        {:ok, {cleaned, revs, final_crevs}}
-
-      {:error, _} = err ->
-        err
+      {:ok, {final_parents, final_crevs}} -> {:ok, {final_parents, revs, final_crevs}}
+      {:error, _} = err -> err
     end
   end
 
-  defp fetch_children_batch(_session, _child_cfg, [], _mode), do: {:ok, {%{}, %{}}}
+  # The children of each parent, as `{row, revisions}` in primary key order.
+  defp fetch_children_batch(_session, _spec, _child_cfg, [], _mode), do: {:ok, %{}}
 
-  defp fetch_children_batch(session, child_cfg, parent_ids, mode) do
-    child_spec = child_cfg.spec
-    child_domain = child_cfg.domain
+  defp fetch_children_batch(session, _spec, %{link: :key} = child_cfg, parent_ids, mode) do
     child_key = child_cfg.child_key
 
-    child_query = %Query{
-      session: session,
-      domain_key: child_domain,
-      filters: [{child_key, {:in, parent_ids}}],
-      orders: [{child_spec.primary_key, :asc}]
-    }
-
-    with {:ok, {child_items, child_revs, nested_crevs}} <-
-           fetch_level(session, child_domain, child_spec, child_query, mode) do
-      {grouped_rows, grouped_revs} =
-        child_items
-        |> Enum.with_index()
-        |> Enum.reduce({%{}, %{}}, fn {item, idx}, {rows_acc, revs_acc} ->
-          fk = Map.get(item, child_key)
-          cid = Map.get(item, child_spec.primary_key)
-          rev = Enum.at(child_revs, idx)
-          nested_rev = Enum.at(nested_crevs, idx, %{})
-
-          rows_acc = Map.update(rows_acc, fk, [item], &(&1 ++ [item]))
-
-          entry_revs =
-            nested_rev
-            |> then(fn m -> if is_nil(rev), do: m, else: Map.put(m, {[], cid}, rev) end)
-
-          revs_acc =
-            if map_size(entry_revs) > 0 do
-              Map.update(revs_acc, fk, entry_revs, &Map.merge(&1, entry_revs))
-            else
-              revs_acc
-            end
-
-          {rows_acc, revs_acc}
-        end)
-
-      {:ok, {grouped_rows, grouped_revs}}
+    with {:ok, children} <- fetch_children(session, child_cfg, child_key, parent_ids, mode) do
+      {:ok,
+       Enum.group_by(
+         children,
+         fn {row, _revs} -> column(row, child_cfg.spec, child_key) end,
+         fn {row, revs} -> {output(row), revs} end
+       )}
     end
   end
+
+  defp fetch_children_batch(session, spec, child_cfg, parent_ids, mode) do
+    primary_key = child_cfg.spec.primary_key
+
+    with {:ok, pairs} <- fetch_pairs(session, spec, child_cfg, parent_ids),
+         child_ids = pairs |> Enum.map(&List.last/1) |> Enum.uniq(),
+         {:ok, children} <- fetch_children(session, child_cfg, primary_key, child_ids, mode) do
+      parents_of = Enum.group_by(pairs, &List.last/1, &hd/1)
+
+      linked =
+        for {row, revs} <- children, parent <- Map.get(parents_of, row[primary_key], []) do
+          {parent, {output(row), revs}}
+        end
+
+      {:ok, Enum.group_by(linked, &elem(&1, 0), &elem(&1, 1))}
+    end
+  end
+
+  # Which child belongs to which parent, by the association that Selecto joins.
+  defp fetch_pairs(session, spec, child_cfg, parent_ids) do
+    %{name: name, link: {:association, _association}} = child_cfg
+    joins = Map.get(spec.domain, :joins) || %{}
+    join = Spec.find_by_string_key(joins, name) || %{type: :left, name: name}
+    key = Enum.find(Map.keys(spec.domain.source.associations), &(to_string(&1) == name))
+    domain = Map.put(spec.domain, :joins, %{key => Map.delete(join, :joins)})
+
+    with {:ok, engine} <- Session.engine(session, domain),
+         {:ok, {pairs, _columns, _aliases}} <-
+           engine
+           |> Selecto.select([spec.primary_key, "#{name}.#{child_cfg.spec.primary_key}"])
+           |> Selecto.filter([{spec.primary_key, {:in, parent_ids}}])
+           |> Selecto.execute() do
+      {:ok,
+       pairs |> Enum.map(&Enum.to_list/1) |> Enum.reject(&is_nil(List.last(&1))) |> Enum.uniq()}
+    end
+  end
+
+  defp fetch_children(_session, _child_cfg, _key, [], _mode), do: {:ok, []}
+
+  defp fetch_children(session, child_cfg, key, ids, mode) do
+    spec = child_cfg.spec
+
+    query = %Query{
+      session: session,
+      domain_key: child_cfg.domain,
+      filters: [{key, {:in, ids}}],
+      orders: [{spec.primary_key, :asc}]
+    }
+
+    with {:ok, {rows, revs, nested_revs}} <-
+           fetch_level(session, child_cfg.domain, spec, query, mode) do
+      {:ok,
+       rows
+       |> Enum.with_index()
+       |> Enum.map(fn {row, idx} ->
+         nested = Enum.at(nested_revs, idx, %{})
+         rev = Enum.at(revs, idx)
+         {row, if(rev, do: Map.put(nested, {[], row[spec.primary_key]}, rev), else: nested)}
+       end)}
+    end
+  end
+
+  defp column(row, spec, field),
+    do: Map.get(row, if(field in spec.root_fields, do: field, else: {:link, field}))
+
+  defp output(row), do: Map.filter(row, fn {key, _value} -> is_binary(key) end)
 
   defp prefix_rev_keys(rel_name, rev_map) do
     Map.new(rev_map, fn {{sub_path, cid}, rev} -> {{[rel_name | sub_path], cid}, rev} end)
   end
 
   defp build_select_plan(%Spec{} = spec) do
-    root_entries = Enum.map(spec.root_fields, fn f -> {f, {:root, f}} end)
+    entries =
+      Enum.map(spec.root_fields, &{&1, {:root, &1}}) ++
+        Enum.map(spec.link_fields, &{&1, {:root, {:link, &1}}}) ++
+        Enum.map(Spec.named_expressions(spec.raw_selects), fn {expr, name} ->
+          {expr, {:root, name}}
+        end) ++
+        Enum.flat_map(sorted(spec.rims), fn {name, rim} ->
+          rim_select_entries([name], rim, spec.summary?)
+        end)
 
-    raw_entries =
-      spec.raw_selects
-      |> Enum.with_index()
-      |> Enum.map(fn {expr, idx} -> {expr, {:raw, raw_alias(expr, idx)}} end)
-
-    rim_entries =
-      spec.rims
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.flat_map(fn {rel_name, rim_spec} ->
-        rim_select_entries([rel_name], rim_spec)
-      end)
-
-    all = root_entries ++ raw_entries ++ rim_entries
-    {Enum.map(all, &elem(&1, 0)), Enum.map(all, &elem(&1, 1))}
+    Enum.unzip(entries)
   end
 
-  defp rim_select_entries(path, rim_spec) do
+  # A rim's primary key tells a missing rim from one of NULLs. In a summary it would
+  # change which rows are the same.
+  defp rim_select_entries(path, rim_spec, summary?) do
     prefix = Enum.join(path, ".")
     rim_pk = to_string(rim_spec.schema.primary_key)
-    fields = if rim_pk in rim_spec.fields, do: rim_spec.fields, else: [rim_pk | rim_spec.fields]
+    fields = if summary?, do: rim_spec.fields, else: Enum.uniq([rim_pk | rim_spec.fields])
 
-    own =
-      Enum.map(fields, fn f ->
-        {"#{prefix}.#{f}", {:rim, path, f, f in rim_spec.fields, f == rim_pk}}
+    Enum.map(fields, &{"#{prefix}.#{&1}", {:rim, path, &1}}) ++
+      Enum.flat_map(sorted(rim_spec.nested_rims), fn {name, nested} ->
+        rim_select_entries(path ++ [name], nested, summary?)
       end)
-
-    nested =
-      rim_spec.nested_rims
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.flat_map(fn {sub_name, sub_spec} ->
-        rim_select_entries(path ++ [sub_name], sub_spec)
-      end)
-
-    own ++ nested
   end
 
-  defp hydrate_row(values, col_plan) do
-    {root_map, rim_buckets} =
-      Enum.zip(values, col_plan)
-      |> Enum.reduce({%{}, %{}}, fn
-        {val, {:root, field}}, {rmap, rbuckets} ->
-          {Map.put(rmap, field, val), rbuckets}
+  defp sorted(map), do: Enum.sort_by(map, &elem(&1, 0))
 
-        {val, {:raw, key}}, {rmap, rbuckets} ->
-          {Map.put(rmap, key, val), rbuckets}
+  defp hydrate_row(values, col_plan, spec) do
+    columns = col_plan |> Enum.zip(values) |> Map.new()
+    root = for {{:root, name}, value} <- columns, into: %{}, do: {name, value}
 
-        {val, {:rim, path, field, requested?, pk?}}, {rmap, rbuckets} ->
-          entry = %{field: field, value: val, requested?: requested?, pk?: pk?}
-          {rmap, Map.update(rbuckets, path, [entry], &(&1 ++ [entry]))}
-      end)
-
-    # Assemble rims deepest-first so nested rims attach cleanly to parent rims,
-    # and NULL FKs (all nil values / nil PK) become `nil`.
-    assembled_rims =
-      rim_buckets
-      |> Map.keys()
-      |> Enum.sort_by(&length/1, :desc)
-      |> Enum.reduce(%{}, fn path, acc ->
-        entries = Map.fetch!(rim_buckets, path)
-        pk_entry = Enum.find(entries, & &1.pk?)
-        all_nil? = Enum.all?(entries, &is_nil(&1.value))
-        absent? = all_nil? or (not is_nil(pk_entry) and is_nil(pk_entry.value))
-
-        rim_val =
-          if absent? do
-            nil
-          else
-            base =
-              entries
-              |> Enum.filter(& &1.requested?)
-              |> Map.new(&{&1.field, &1.value})
-
-            # Attach any direct child nested rims under this path
-            prefix_len = length(path) + 1
-
-            Enum.reduce(acc, base, fn {sub_path, sub_val}, m ->
-              if length(sub_path) == prefix_len and Enum.take(sub_path, length(path)) == path do
-                Map.put(m, List.last(sub_path), sub_val)
-              else
-                m
-              end
-            end)
-          end
-
-        Map.put(acc, path, rim_val)
-      end)
-
-    Enum.reduce(assembled_rims, root_map, fn
-      {[top_rel], rim_val}, acc -> Map.put(acc, top_rel, rim_val)
-      _nested, acc -> acc
+    Enum.reduce(spec.rims, root, fn {name, rim}, row ->
+      Map.put(row, name, hydrate_rim(columns, [name], rim))
     end)
   end
 
-  defp raw_alias({:as, _expr, alias_name}, _idx), do: to_string(alias_name)
-  defp raw_alias({:field, _expr, alias_name}, _idx), do: to_string(alias_name)
-  defp raw_alias({op, field}, _idx) when is_atom(op) and is_binary(field), do: "#{op}_#{field}"
-  defp raw_alias({op, field}, _idx) when is_atom(op) and is_atom(field), do: "#{op}_#{field}"
-  defp raw_alias(_expr, idx), do: "expr_#{idx}"
+  # The rim's map, or nil if its row is missing: without a primary key, or, where
+  # that was not selected, without any value.
+  defp hydrate_rim(columns, path, rim) do
+    nested =
+      Map.new(rim.nested_rims, fn {name, nested} ->
+        {name, hydrate_rim(columns, path ++ [name], nested)}
+      end)
+
+    row = Map.merge(Map.new(rim.fields, &{&1, columns[{:rim, path, &1}]}), nested)
+
+    missing? =
+      case Map.fetch(columns, {:rim, path, to_string(rim.schema.primary_key)}) do
+        {:ok, key} -> is_nil(key)
+        :error -> Enum.all?(row, fn {_name, value} -> is_nil(value) end)
+      end
+
+    if missing?, do: nil, else: row
+  end
 
   defp has_row_revision?(domain) do
     is_map(get_in(domain, [:writes, :row_revision]))

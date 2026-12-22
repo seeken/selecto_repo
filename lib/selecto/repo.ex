@@ -7,7 +7,8 @@ defmodule Selecto.Repo do
   returning the exact same nested apex / rim / child-array shape for both.
 
   - Use `rows/1` / `find_row/2` for listings, views, and aggregate projections
-    (returns plain maps with zero cone overhead).
+    (returns plain maps with zero cone overhead). See `rows/1` for grouping and
+    `distinct/2`.
   - Use `as_cone/1` / `find_cone/2` + `prepare_update_cone/3` / `update_cone/3`
     when loading an editable graph whose query selection defines its exact
     write boundary.
@@ -35,14 +36,30 @@ defmodule Selecto.Repo do
 
   # Read-only shaped projections (plain maps, same nested shape as cones) -----
 
-  @doc "Executes a read-only shaped query returning plain nested maps (apex + rims + child lists)."
+  @doc """
+  Executes a read-only shaped query returning plain nested maps (apex + rims + child lists).
+
+  A row carries the root's primary key beside the selected fields, as a cone does.
+  A summary carries only what was selected. A query is a summary if it has a
+  `group_by/2`, selects an aggregate, or is `distinct/2`.
+
+  - **Grouping:** a child collection can be selected if the parent field it is
+    keyed by is grouped.
+  - **Distinct:** returns each combination of the selected root and rim fields
+    once. It can be ordered by selected fields only. Child collections need the
+    primary key among the selected fields. Selected expressions, and grouped fields
+    left out of a grouped selection, are refused with `:repo_invalid_argument`.
+  - **Names:** each output needs its own name. A second one with the same name is
+    refused with `:repo_invalid_argument`, naming the output. Repeating the same
+    field or expression selects it once.
+  """
   @spec rows(Query.t()) :: {:ok, [map()]} | {:error, Selecto.Error.t()}
   def rows(%Query{} = query), do: Loader.load_rows(query)
 
   @doc "Executes a read-only shaped query expecting zero or one row."
   @spec row(Query.t()) :: {:ok, map() | nil} | {:error, Selecto.Error.t()}
   def row(%Query{} = query) do
-    case Loader.load_rows(Query.limit(query, 2)) do
+    case Loader.load_rows(Query.at_most(query, 2)) do
       {:ok, []} -> {:ok, nil}
       {:ok, [one]} -> {:ok, one}
       {:ok, _many} -> Error.error(:repo_multiple_matches, "more than one row matched query")
@@ -88,7 +105,7 @@ defmodule Selecto.Repo do
   @doc "Loads zero or one editable cone."
   @spec as_cone(Query.t()) :: {:ok, Cone.t() | nil} | {:error, Selecto.Error.t()}
   def as_cone(%Query{} = query) do
-    case Loader.load_cones(Query.limit(query, 2)) do
+    case Loader.load_cones(Query.at_most(query, 2)) do
       {:ok, []} -> {:ok, nil}
       {:ok, [one]} -> {:ok, one}
       {:ok, _many} -> Error.error(:repo_multiple_matches, "more than one cone matched query")
@@ -146,7 +163,7 @@ defmodule Selecto.Repo do
   def create_cone(%Session{} = session, domain_key, attrs, opts \\ [])
       when is_map(attrs) and is_list(opts) do
     with {:ok, domain} <- Session.fetch_domain(session, domain_key),
-         {:ok, engine} <- Session.engine(session, domain),
+         {:ok, engine} <- Session.engine(session, domain, :write),
          {:ok, attrs} <- Diff.prepare_create(domain, attrs, opts),
          {:ok, result} <-
            engine

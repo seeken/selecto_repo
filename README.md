@@ -9,6 +9,19 @@ Domain-governed repository, read-only shaped projections, and editable cones for
 - **Anchor roots:** Child-only cone edits compile to `SelectoUpdato.anchor/2` (`SELECT ... FOR UPDATE` on PostgreSQL, `SELECT ...` on SQLite) — never issuing a fake `UPDATE` on the untouched parent row.
 - **Fail-closed safety:** Omitting a baseline child from a flat list never implicitly deletes (`:repo_child_omitted`), to-one rims are strictly read-only (`:rim_read_only`), host-bound `bind_on_create` fields refuse client values, `append_only` relationships refuse updates/deletes, and missing/stale `row_revision` tokens fail with `:row_revision_required` (428) / `:stale_revision` (412).
 
+## What a query returns
+
+- **Rows and cones** carry the root's primary key beside the selected fields. A **summary** carries only what was selected. A `rows/1` query is a summary if it has a `group_by/2`, selects an aggregate, or is `distinct/2`.
+- **`distinct/2`** returns each combination of the selected root and rim fields once. It is refused with `:repo_invalid_argument` for selected expressions, for an order by a field that is not selected, for child collections without the primary key, and for grouped fields that are not selected. Cones refuse it, as they refuse `group_by/2`.
+- **Child collections in a summary** need the parent field they are keyed by in `group_by/2`.
+- **Output names** are unique. A second output of the same name is refused with `:repo_invalid_argument`, and `details.output` names it.
+- **Limits:** `row/1` and `as_cone/1` fail with `:repo_multiple_matches` if the query matches more than one row. A `limit/2` of 1 takes the first.
+- **Associations** apply all their conditions (`where`, `conditions`, `through`, scope keys) to rims, filters and child collections. A child that no longer meets them is not in the reloaded cone.
+
+`Selecto.Repo.Registry` describes how `rim/3` and `owned/3` combine domains, and how a related domain's `required_filters` and redactions apply.
+
+`:max_items` on a relationship also counts rows that others added after the cone was loaded.
+
 ## Development
 
 ```bash

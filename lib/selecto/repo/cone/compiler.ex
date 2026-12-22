@@ -61,7 +61,8 @@ defmodule Selecto.Repo.Cone.Compiler do
     Session.transaction(session, cone.domain_key, fn tx_session ->
       with {:ok, operation} <- build_operation(cone, diff, tx_session),
            {:ok, _result} <- SelectoUpdato.execute(operation),
-           {:ok, reloaded} <- reload_cone(tx_session, cone) do
+           {:ok, reloaded} <- reload_cone(tx_session, cone),
+           :ok <- Diff.check_written_items(cone.spec, diff.children, reloaded.value) do
         reloaded
       else
         {:error, error} ->
@@ -71,7 +72,7 @@ defmodule Selecto.Repo.Cone.Compiler do
   end
 
   defp build_operation(%Cone{} = cone, %Diff{} = diff, %Session{} = session) do
-    with {:ok, engine} <- Session.engine(session, cone.domain) do
+    with {:ok, engine} <- Session.engine(session, cone.domain, :write) do
       pk = cone.spec.primary_key
       nested_payload = build_nested_payload(diff.children)
 

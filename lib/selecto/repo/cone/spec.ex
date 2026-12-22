@@ -4,7 +4,7 @@ defmodule Selecto.Repo.Cone.Spec do
   apex / rim / owned-child tree, enforcing static cone-editability rules.
   """
 
-  alias Selecto.Repo.{Error, Query}
+  alias Selecto.Repo.{Error, Query, Registry}
 
   @type rim_spec :: %{
           name: String.t(),
@@ -18,6 +18,7 @@ defmodule Selecto.Repo.Cone.Spec do
           name: String.t(),
           rel_spec: map(),
           writable?: boolean(),
+          link: :key | {:association, map()},
           parent_key: String.t(),
           child_key: String.t(),
           domain: map(),
@@ -33,7 +34,9 @@ defmodule Selecto.Repo.Cone.Spec do
           rims: %{String.t() => rim_spec()},
           children: %{String.t() => child_spec()},
           updatable_relationships: [String.t()],
-          link_fields: [String.t()]
+          link_fields: [String.t()],
+          summary?: boolean(),
+          group_by: [String.t()]
         }
 
   defstruct [
@@ -45,28 +48,189 @@ defmodule Selecto.Repo.Cone.Spec do
     rims: %{},
     children: %{},
     updatable_relationships: [],
-    # Fields loaded only to group children under their row, and stripped afterwards.
-    link_fields: []
+    # Fields loaded only to group children under their row. They are no output.
+    link_fields: [],
+    # A summary has no row identity, so nothing is added to what was selected.
+    summary?: false,
+    group_by: []
   ]
 
   @doc """
   Build a `%Spec{}` for `query` and `domain`.
 
   `mode` is `:rows` (read-only shaped projection — allows aggregates, group_by,
-  distinct, and to-many filters) or `:cone` (editable cone — fails closed on
+  distinct over plain fields, and to-many filters) or `:cone` (editable cone — fails closed on
   aggregates, group_by, distinct, and direct to-many filters).
   """
   @spec build(map(), Query.t(), :rows | :cone) :: {:ok, t()} | {:error, Selecto.Error.t()}
   def build(domain, %Query{} = query, mode) when mode in [:rows, :cone] do
-    with :ok <- validate_query_shape(domain, query, mode) do
-      selected =
-        case query.selected do
-          [] -> default_fields(domain)
-          list -> list
-        end
+    selected = if query.selected == [], do: default_fields(domain), else: query.selected
+    summary? = query.group_by != [] or query.distinct or Enum.any?(selected, &aggregate?/1)
 
-      build_for_domain(domain, selected, mode)
+    with :ok <- validate_query_shape(domain, query, mode),
+         :ok <- validate_limited_joins(domain, query),
+         {:ok, spec} <- build_for_domain(domain, selected, mode, summary?) do
+      resolve_grouping(spec, query)
     end
+  end
+
+  @aggregates ~w(count count_distinct sum avg min max stddev variance string_agg array_agg
+                 array_agg_distinct json_agg jsonb_agg bool_and bool_or every ratio_of_sums)
+
+  defp aggregate?({:window, _call, _opts}), do: false
+  defp aggregate?({:func, name, args}), do: aggregate_name?(name) or aggregate?(args)
+  defp aggregate?({:func, name, args, _opts}), do: aggregate_name?(name) or aggregate?(args)
+
+  defp aggregate?(expr) when is_tuple(expr) and tuple_size(expr) > 1 do
+    [op | args] = Tuple.to_list(expr)
+    aggregate_name?(op) or Enum.any?(args, &aggregate?/1)
+  end
+
+  defp aggregate?(exprs) when is_list(exprs), do: Enum.any?(exprs, &aggregate?/1)
+  defp aggregate?(_expr), do: false
+
+  defp aggregate_name?(name) when is_atom(name) or is_binary(name),
+    do: name |> to_string() |> String.downcase() |> then(&(&1 in @aggregates))
+
+  defp aggregate_name?(_name), do: false
+
+  # Which fields the statement groups by, for a summary.
+  defp resolve_grouping(%__MODULE__{summary?: false} = spec, _query), do: {:ok, spec}
+
+  defp resolve_grouping(spec, %Query{distinct: false} = query) do
+    with :ok <- validate_child_links(spec, query.group_by, "group_by"),
+         do: {:ok, %{spec | group_by: query.group_by}}
+  end
+
+  # A grouped row is unlike every other if all grouped fields are selected, and an
+  # aggregate without a group gives one row.
+  defp resolve_grouping(spec, %Query{group_by: [_ | _]} = query) do
+    case query.group_by -- output_fields(spec) do
+      [] ->
+        resolve_grouping(spec, %{query | distinct: false})
+
+      missing ->
+        distinct_error(
+          "distinct over grouped rows needs every grouped field selected; missing " <>
+            Enum.join(missing, ", "),
+          %{fields: missing}
+        )
+    end
+  end
+
+  # Selecting distinct plain fields is grouping by them.
+  defp resolve_grouping(spec, query) do
+    fields = output_fields(spec)
+    unselected = for order <- query.orders, name = order_name(order), name not in fields, do: name
+
+    cond do
+      Enum.any?(spec.raw_selects, &aggregate?/1) ->
+        resolve_grouping(spec, %{query | distinct: false})
+
+      spec.raw_selects != [] ->
+        distinct_error(
+          "distinct applies to plain fields only, not to #{inspect(hd(spec.raw_selects))}; " <>
+            "use group_by instead",
+          %{selection: inspect(hd(spec.raw_selects))}
+        )
+
+      unselected != [] ->
+        distinct_error(
+          "distinct rows can be ordered by selected fields only, not by " <>
+            Enum.join(unselected, ", "),
+          %{fields: unselected}
+        )
+
+      true ->
+        linked = if spec.primary_key in fields, do: fields ++ spec.link_fields, else: fields
+
+        with :ok <- validate_child_links(spec, linked, "select"),
+             do: {:ok, %{spec | group_by: linked}}
+    end
+  end
+
+  defp order_name({field, _dir}) when is_binary(field), do: field
+  defp order_name(other), do: inspect(other)
+
+  defp distinct_error(message, details),
+    do: Error.error(:repo_invalid_argument, message, Map.put(details, :reason, :distinct))
+
+  defp validate_child_links(spec, fields, clause) do
+    case Enum.find(spec.children, fn {_name, child} -> child.parent_key not in fields end) do
+      nil ->
+        :ok
+
+      {name, child} ->
+        Error.error(
+          :repo_invalid_argument,
+          "child collection '#{name}' of a summary needs '#{child.parent_key}' in #{clause}",
+          %{relationship: name, field: child.parent_key, reason: :child_key_not_grouped}
+        )
+    end
+  end
+
+  # The root and rim fields of `spec`, by their paths.
+  defp output_fields(spec) do
+    spec.root_fields ++ Enum.flat_map(spec.rims, fn {name, rim} -> rim_fields(rim, name) end)
+  end
+
+  defp rim_fields(rim, path) do
+    Enum.map(rim.fields, &"#{path}.#{&1}") ++
+      Enum.flat_map(rim.nested_rims, fn {name, rim} -> rim_fields(rim, "#{path}.#{name}") end)
+  end
+
+  # A join reads the related table without its domain. Where the registry could not
+  # put that domain's required filters on the association, the join is refused.
+  defp validate_limited_joins(domain, query) do
+    schemas = Map.get(domain, :schemas) || %{}
+    terms = [query.filters |> List.wrap(), query.orders, query.group_by, expressions(query)]
+
+    terms
+    |> references()
+    |> Enum.find_value(:ok, fn reference ->
+      steps = reference |> String.split(".") |> Enum.drop(-1)
+      name = unlimited_step(domain.source, steps, schemas)
+      name && unlimited_error(name)
+    end)
+  end
+
+  defp expressions(query), do: Enum.reject(query.selected, &(is_atom(&1) or is_binary(&1)))
+
+  defp references(term) when is_binary(term), do: [term]
+  defp references(term) when is_list(term), do: Enum.flat_map(term, &references/1)
+
+  # The value beside a field is no reference.
+  defp references({field, value}) when is_binary(field) and (is_binary(value) or is_list(value)),
+    do: [field]
+
+  defp references(term) when is_tuple(term), do: term |> Tuple.to_list() |> references()
+  defp references(term) when is_atom(term), do: [Atom.to_string(term)]
+  defp references(_term), do: []
+
+  defp unlimited_step(_relation, [], _schemas), do: nil
+
+  defp unlimited_step(relation, [name | rest], schemas) do
+    case find_by_string_key(Map.get(relation, :associations) || %{}, name) do
+      nil ->
+        nil
+
+      association ->
+        if Registry.unlimited?(association) do
+          name
+        else
+          target = find_by_string_key(schemas, to_string(Map.get(association, :queryable)))
+          unlimited_step(target || %{}, rest, schemas)
+        end
+    end
+  end
+
+  defp unlimited_error(name) do
+    Error.error(
+      :repo_invalid_argument,
+      "relationship '#{name}' cannot be joined: its domain has a required filter that is no " <>
+        "equality on a field of its own",
+      %{relationship: name, reason: :required_filter_not_applied}
+    )
   end
 
   defp validate_query_shape(_domain, _query, :rows), do: :ok
@@ -143,7 +307,7 @@ defmodule Selecto.Repo.Cone.Spec do
     MapSet.new(from_assocs ++ from_writes)
   end
 
-  defp build_for_domain(domain, selected, mode) do
+  defp build_for_domain(domain, selected, mode, summary? \\ false) do
     source = domain.source
     pk = to_string(source.primary_key)
     known_fields = source.fields |> Enum.map(&to_string/1) |> MapSet.new()
@@ -163,14 +327,18 @@ defmodule Selecto.Repo.Cone.Spec do
              classify_select_item(item, acc, known_fields, assocs, schemas, write_rels, mode)
            end),
          {:ok, rims} <- build_rims(grouped.rim_paths, assocs, schemas),
-         {:ok, children} <- build_children(grouped.child_paths, domain, assocs, write_rels, mode) do
-      selected_root_set = MapSet.new(grouped.root_fields)
-
-      root_fields =
-        if MapSet.member?(selected_root_set, pk),
-          do: Enum.uniq(grouped.root_fields),
-          else: [pk | Enum.uniq(grouped.root_fields)]
-
+         {:ok, children} <- build_children(grouped.child_paths, domain, assocs, write_rels, mode),
+         selected_root_set = MapSet.new(grouped.root_fields),
+         root_fields = Enum.uniq(grouped.root_fields),
+         root_fields =
+           if(summary? or pk in root_fields, do: root_fields, else: [pk | root_fields]),
+         raw_selects = Enum.uniq(grouped.raw_selects),
+         :ok <-
+           validate_output_names(
+             root_fields ++
+               Enum.map(named_expressions(raw_selects), &elem(&1, 1)) ++
+               Map.keys(rims) ++ Map.keys(children)
+           ) do
       link_fields =
         children
         |> Enum.map(fn {_name, child} -> child.parent_key end)
@@ -187,14 +355,48 @@ defmodule Selecto.Repo.Cone.Spec do
        %__MODULE__{
          domain: domain,
          primary_key: pk,
-         root_fields: root_fields ++ link_fields,
+         root_fields: root_fields,
          link_fields: link_fields,
+         summary?: summary?,
          selected_root_fields: selected_root_set,
-         raw_selects: grouped.raw_selects,
+         raw_selects: raw_selects,
          rims: rims,
          children: children,
          updatable_relationships: updatable
        }}
+    end
+  end
+
+  @doc false
+  # Each selected expression with the name of its output.
+  def named_expressions(expressions) do
+    expressions
+    |> Enum.with_index()
+    |> Enum.map(fn {expr, idx} -> {expr, output_name(expr, idx)} end)
+  end
+
+  defp output_name({op, _expr, name}, _idx) when op in [:as, :field], do: to_string(name)
+
+  defp output_name({:func, _name, _args, opts}, idx) when is_list(opts),
+    do: to_string(Keyword.get(opts, :as) || "expr_#{idx}")
+
+  defp output_name({op, field}, _idx)
+       when is_atom(op) and (is_binary(field) or is_atom(field)),
+       do: "#{op}_#{field}"
+
+  defp output_name(_expr, idx), do: "expr_#{idx}"
+
+  defp validate_output_names(names) do
+    case Enum.uniq(names -- Enum.uniq(names)) do
+      [] ->
+        :ok
+
+      [name | _] ->
+        Error.error(
+          :repo_invalid_argument,
+          "more than one output is named '#{name}'; give each selection its own name",
+          %{output: name, reason: :duplicate_output}
+        )
     end
   end
 
@@ -272,8 +474,11 @@ defmodule Selecto.Repo.Cone.Spec do
       assoc = find_by_string_key(assocs, rel_name)
       schema = find_by_string_key(schemas, to_string(Map.get(assoc, :queryable)))
 
-      case build_rim_node(rel_name, assoc, schema, sub_paths, schemas) do
-        {:ok, rim_spec} -> {:cont, {:ok, Map.put(acc, rel_name, rim_spec)}}
+      with false <- Registry.unlimited?(assoc),
+           {:ok, rim_spec} <- build_rim_node(rel_name, assoc, schema, sub_paths, schemas) do
+        {:cont, {:ok, Map.put(acc, rel_name, rim_spec)}}
+      else
+        true -> {:halt, unlimited_error(rel_name)}
         {:error, _} = err -> {:halt, err}
       end
     end)
@@ -316,7 +521,8 @@ defmodule Selecto.Repo.Cone.Spec do
         err
 
       {:ok, {fields, nested_paths}} ->
-        with {:ok, nested_rims} <- build_rims(nested_paths, sub_assocs, root_schemas) do
+        with {:ok, nested_rims} <- build_rims(nested_paths, sub_assocs, root_schemas),
+             :ok <- validate_output_names(Enum.uniq(fields) ++ Map.keys(nested_rims)) do
           {:ok,
            %{
              name: rel_name,
@@ -338,28 +544,28 @@ defmodule Selecto.Repo.Cone.Spec do
         {:ok, child_domain, parent_key, child_key, writable?} ->
           case build_for_domain(child_domain, sub_paths, mode) do
             {:ok, child_spec} ->
-              parent_key_str = to_string(parent_key)
-              child_key_str = to_string(child_key)
+              link = child_link(assoc, write_rel)
 
-              # Ensure child_key is fetched so loader can group children by parent
-              child_fields =
-                if child_key_str in child_spec.root_fields,
-                  do: child_spec.root_fields,
-                  else: [child_key_str | child_spec.root_fields]
+              # Children found by their keys carry the parent's key. Children found
+              # through the association are matched by both primary keys.
+              {parent_key, child_key} =
+                case link do
+                  :key -> {to_string(parent_key), to_string(child_key)}
+                  _association -> {to_string(parent_domain.source.primary_key), nil}
+                end
 
-              # The loader strips child_key itself, once it has grouped by it.
-              child_spec = %{
-                child_spec
-                | root_fields: child_fields,
-                  link_fields: List.delete(child_spec.link_fields, child_key_str)
-              }
+              child_spec =
+                if link == :key and child_key not in child_spec.root_fields,
+                  do: %{child_spec | link_fields: Enum.uniq([child_key | child_spec.link_fields])},
+                  else: child_spec
 
               entry = %{
                 name: rel_name,
                 rel_spec: write_rel || %{},
                 writable?: writable?,
-                parent_key: parent_key_str,
-                child_key: child_key_str,
+                link: link,
+                parent_key: parent_key,
+                child_key: child_key,
                 domain: child_domain,
                 spec: child_spec
               }
@@ -375,6 +581,25 @@ defmodule Selecto.Repo.Cone.Spec do
       end
     end)
   end
+
+  @key_properties [:queryable, :field, :owner_key, :related_key, :cardinality, :name, :write]
+  @key_properties @key_properties ++ Enum.map(@key_properties, &Atom.to_string/1)
+
+  # An association that says more than which keys match (a condition, a scope key, a
+  # table in between) has to pick the children itself.
+  defp child_link(assoc, write_rel) when is_map(assoc) do
+    # The child's own domain applies its required filters to every read.
+    own_policy = Registry.required_policy(Map.get(write_rel || %{}, :domain))
+    own_policy? = own_policy == {:ok, Map.get(assoc, :where)}
+
+    assoc = Registry.unmarked(assoc)
+    properties = Map.drop(assoc, @key_properties)
+    properties = if own_policy?, do: Map.delete(properties, :where), else: properties
+
+    if properties == %{}, do: :key, else: {:association, assoc}
+  end
+
+  defp child_link(_assoc, _write_rel), do: :key
 
   defp resolve_child_domain(rel_name, write_rel, assoc, parent_domain) do
     cond do
@@ -393,7 +618,7 @@ defmodule Selecto.Repo.Cone.Spec do
             name: Map.get(schema, :name, rel_name),
             source: schema,
             schemas: schemas,
-            joins: Map.get(parent_domain, :joins, %{})
+            joins: child_joins(parent_domain, rel_name, schema)
           }
 
           {:ok, synthetic_domain, Map.get(assoc, :owner_key), Map.get(assoc, :related_key), false}
@@ -414,8 +639,26 @@ defmodule Selecto.Repo.Cone.Spec do
     end
   end
 
+  # A child is the root of its own query, so its joins are those below its own.
+  defp child_joins(parent_domain, rel_name, schema) do
+    joins = Map.get(parent_domain, :joins) || %{}
+    associations = Map.get(schema, :associations) || %{}
+
+    case find_by_string_key(joins, rel_name) do
+      %{joins: %{} = nested} ->
+        nested
+
+      _ ->
+        Map.filter(joins, fn {name, _join} ->
+          is_map(find_by_string_key(associations, to_string(name)))
+        end)
+    end
+  end
+
+  # Selecto refuses a selection of redacted fields.
   defp default_fields(domain) do
-    domain.source.fields |> Enum.map(&to_string/1)
+    redacted = domain.source |> Map.get(:redact_fields) |> List.wrap() |> Enum.map(&to_string/1)
+    Enum.map(domain.source.fields, &to_string/1) -- redacted
   end
 
   @doc false

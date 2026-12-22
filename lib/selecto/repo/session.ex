@@ -109,12 +109,15 @@ defmodule Selecto.Repo.Session do
   A tenant session refuses, with `:missing_tenant_scope`, a domain whose root
   declares no tenant field but whose associations reach a tenant-owned schema:
   nothing on that root could limit the joined rows to the tenant.
+
+  Pass `:write` as `mode` for an engine that writes. A foreign key written there
+  has to name a row of the tenant, whatever condition its rim is read with.
   """
-  @spec engine(t(), atom() | String.t() | map()) ::
+  @spec engine(t(), atom() | String.t() | map(), :read | :write) ::
           {:ok, Selecto.t()} | {:error, Selecto.Error.t()}
-  def engine(%__MODULE__{} = session, domain_or_key) do
+  def engine(%__MODULE__{} = session, domain_or_key, mode \\ :read) do
     with {:ok, domain} <- fetch_domain(session, domain_or_key),
-         {:ok, base} <- configure_engine(session, domain),
+         {:ok, base} <- configure_engine(session, domain, mode),
          {:ok, scoped} <- apply_tenant(base, session) do
       case session.tx_engine do
         nil -> {:ok, scoped}
@@ -158,9 +161,9 @@ defmodule Selecto.Repo.Session do
     end
   end
 
-  defp configure_engine(session, domain) do
+  defp configure_engine(session, domain, mode) do
     Selecto.configure(
-      Registry.engine_domain(domain),
+      Registry.engine_domain(domain, mode),
       session.connection,
       Keyword.put(session.opts, :adapter, session.adapter)
     )

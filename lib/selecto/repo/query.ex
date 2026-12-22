@@ -18,6 +18,15 @@ defmodule Selecto.Repo.Query do
           offset: non_neg_integer() | nil
         }
 
+  @directions [
+    :asc,
+    :desc,
+    :asc_nulls_first,
+    :asc_nulls_last,
+    :desc_nulls_first,
+    :desc_nulls_last
+  ]
+
   @enforce_keys [:session, :domain_key]
   defstruct [
     :session,
@@ -72,6 +81,13 @@ defmodule Selecto.Repo.Query do
     %{query | filters: query.filters ++ [normalized]}
   end
 
+  @doc """
+  Sorts by a field, `{field, direction}`, `direction: field`, a sort from `Selecto.Expr`, or a
+  list of these. A field alone sorts ascending.
+
+  A direction is `:asc`, `:desc`, or one of these with `_nulls_first` or `_nulls_last`. Its name
+  as a string works too, in any case. Any other direction raises `ArgumentError`.
+  """
   @spec order_by(t(), term()) :: t()
   def order_by(%__MODULE__{} = query, specs) when is_list(specs) do
     %{query | orders: query.orders ++ Enum.map(specs, &normalize_order/1)}
@@ -81,9 +97,12 @@ defmodule Selecto.Repo.Query do
     %{query | orders: query.orders ++ [normalize_order(spec)]}
   end
 
-  @spec order_by(t(), atom() | String.t(), :asc | :desc | String.t()) :: t()
+  @spec order_by(t(), term(), atom() | String.t()) :: t()
   def order_by(%__MODULE__{} = query, field, dir) do
-    %{query | orders: query.orders ++ [{to_string(field), normalize_dir(dir)}]}
+    case direction(dir) do
+      {:ok, dir} -> %{query | orders: query.orders ++ [{order_field(field), dir}]}
+      :error -> invalid_direction!(dir)
+    end
   end
 
   @spec group_by(t(), [term()] | term()) :: t()
@@ -95,6 +114,7 @@ defmodule Selecto.Repo.Query do
     %{query | group_by: query.group_by ++ [to_string(field)]}
   end
 
+  @doc "Returns each combination of the selected fields once. See `Selecto.Repo.rows/1`."
   @spec distinct(t(), boolean()) :: t()
   def distinct(%__MODULE__{} = query, flag \\ true) when is_boolean(flag) do
     %{query | distinct: flag}
@@ -105,20 +125,45 @@ defmodule Selecto.Repo.Query do
     %{query | limit: count}
   end
 
+  @doc false
+  # Lowers the limit to `count`, and keeps a smaller one.
+  def at_most(%__MODULE__{limit: limit} = query, count),
+    do: %{query | limit: min(limit || count, count)}
+
   @spec offset(t(), non_neg_integer()) :: t()
   def offset(%__MODULE__{} = query, count) when is_integer(count) and count >= 0 do
     %{query | offset: count}
   end
 
-  defp normalize_order({field, dir}), do: {to_string(field), normalize_dir(dir)}
+  # `{field, direction}`, or `direction: field` as in a keyword list.
+  defp normalize_order({field, dir}) do
+    case {direction(dir), field} do
+      {{:ok, dir}, _field} -> {order_field(field), dir}
+      {:error, field} when field in @directions -> {order_field(dir), field}
+      {:error, _field} -> invalid_direction!(dir)
+    end
+  end
 
   defp normalize_order(field) when is_atom(field) or is_binary(field),
     do: {to_string(field), :asc}
 
   defp normalize_order(other), do: other
 
-  defp normalize_dir(:desc), do: :desc
-  defp normalize_dir("desc"), do: :desc
-  defp normalize_dir("DESC"), do: :desc
-  defp normalize_dir(_), do: :asc
+  defp order_field(field) when is_atom(field), do: Atom.to_string(field)
+  defp order_field(field), do: field
+
+  defp direction(dir) when dir in @directions, do: {:ok, dir}
+
+  defp direction(dir) when is_binary(dir) do
+    name = String.downcase(dir)
+    Enum.find_value(@directions, :error, &(Atom.to_string(&1) == name && {:ok, &1}))
+  end
+
+  defp direction(_dir), do: :error
+
+  defp invalid_direction!(dir) do
+    raise ArgumentError,
+          "unknown sort direction #{inspect(dir)}, expected one of " <>
+            Enum.map_join(@directions, ", ", &inspect/1)
+  end
 end

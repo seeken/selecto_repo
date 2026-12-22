@@ -13,7 +13,8 @@ defmodule Selecto.Repo.Cone.Diff do
   - `append_only` relationships refuse `update` and `delete` (`:mode_append_only`)
   - Host-bound `bind_on_create` fields fail closed if supplied by the client, and
     `max_items` caps each collection, at every level and on cone creation too
-  - Type-aware equality prevents phantom diffs on `"1.50"` vs `1.5` or `Decimal`
+  - Type-aware equality prevents phantom diffs on `"1.50"` vs `1.5` or `Decimal`,
+    and on a date or time given as ISO 8601 text or with another precision
   - Unedited echoes produce a no-op diff (`noop?: true`)
   """
 
@@ -975,6 +976,43 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
+  @doc false
+  # Rows that others added since the cone was loaded count as well. The write holds
+  # the root row, so once it is done the reloaded collections are final.
+  def check_written_items(%Spec{} = spec, deltas, row, path \\ []) do
+    Enum.reduce_while(deltas, :ok, fn {name, delta}, :ok ->
+      child = Map.fetch!(spec.children, name)
+      rows = Map.get(row, name, [])
+      path = path ++ [name]
+
+      with :ok <- check_added_items(child, delta, length(rows), path),
+           :ok <- check_nested_items(child, delta, rows, path) do
+        {:cont, :ok}
+      else
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp check_added_items(_child, %{create: []}, _count, _path), do: :ok
+
+  defp check_added_items(child, _delta, count, path),
+    do: check_max_items(child.rel_spec, child.name, count, path)
+
+  defp check_nested_items(child, delta, rows, path) do
+    primary_key = child.spec.primary_key
+
+    Enum.reduce_while(delta.update, :ok, fn entry, :ok ->
+      nested = Map.take(entry, Map.keys(child.spec.children))
+      row = Enum.find(rows, %{}, &(&1[primary_key] == entry[primary_key]))
+
+      case check_written_items(child.spec, nested, row, path) do
+        :ok -> {:cont, :ok}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
   defp resolve_bound_on_create(rel_spec, rel_name, opts) do
     declared = rel_spec |> Map.get(:bind_on_create) |> List.wrap() |> Enum.map(&to_string/1)
     Enum.uniq(declared ++ Map.keys(resolve_host_binds(rel_name, opts)))
@@ -1059,6 +1097,23 @@ defmodule Selecto.Repo.Cone.Diff do
     normalize_bool(a) == normalize_bool(b)
   end
 
+  def values_equal?(a, b, type)
+      when is_struct(a, DateTime) or is_struct(b, DateTime) or
+             type in [:utc_datetime, :utc_datetime_usec],
+      do: same_time?(a, b, &to_instant/1, DateTime)
+
+  def values_equal?(a, b, type)
+      when is_struct(a, NaiveDateTime) or is_struct(b, NaiveDateTime) or
+             type in [:naive_datetime, :naive_datetime_usec],
+      do: same_time?(a, b, &to_naive/1, NaiveDateTime)
+
+  def values_equal?(a, b, type)
+      when is_struct(a, Time) or is_struct(b, Time) or type in [:time, :time_usec],
+      do: same_time?(a, b, &parse_time(&1, Time), Time)
+
+  def values_equal?(a, b, type) when is_struct(a, Date) or is_struct(b, Date) or type == :date,
+    do: same_time?(a, b, &parse_time(&1, Date), Date)
+
   def values_equal?(%Decimal{} = a, b, _type) do
     case to_decimal(b) do
       {:ok, db} -> Decimal.compare(a, db) == :eq
@@ -1075,6 +1130,45 @@ defmodule Selecto.Repo.Cone.Diff do
 
   def values_equal?(a, b, _type) when is_number(a) and is_number(b), do: a == b
   def values_equal?(a, b, _type), do: a == b
+
+  defp same_time?(a, b, parse, module) do
+    case {parse.(a), parse.(b)} do
+      {{:ok, a}, {:ok, b}} -> module.compare(a, b) == :eq
+      _ -> a == b
+    end
+  end
+
+  defp parse_time(%module{} = value, module), do: {:ok, value}
+  defp parse_time(value, module) when is_binary(value), do: module.from_iso8601(value)
+  defp parse_time(_value, _module), do: :error
+
+  # An instant stored without an offset, as SQLite does, is in UTC.
+  defp to_instant(%DateTime{} = value), do: {:ok, value}
+
+  defp to_instant(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, instant, _offset} ->
+        {:ok, instant}
+
+      {:error, :missing_offset} ->
+        value |> NaiveDateTime.from_iso8601!() |> DateTime.from_naive("Etc/UTC")
+
+      {:error, _} ->
+        :error
+    end
+  end
+
+  defp to_instant(_value), do: :error
+
+  # Text with an offset is an instant, not a naive time.
+  defp to_naive(value) when is_binary(value) do
+    case DateTime.from_iso8601(value) do
+      {:ok, _instant, _offset} -> :error
+      _ -> NaiveDateTime.from_iso8601(value)
+    end
+  end
+
+  defp to_naive(value), do: parse_time(value, NaiveDateTime)
 
   defp to_decimal(%Decimal{} = d), do: {:ok, d}
   defp to_decimal(n) when is_integer(n), do: {:ok, Decimal.new(n)}
