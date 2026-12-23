@@ -15,6 +15,7 @@ Domain-governed repository, read-only shaped projections, and editable cones for
 - **`distinct/2`** returns each combination of the selected root and rim fields once. It is refused with `:repo_invalid_argument` for selected expressions, for an order by a field that is not selected, for child collections without the primary key, and for grouped fields that are not selected. Cones refuse it, as they refuse `group_by/2`.
 - **Child collections in a summary** need the parent field they are keyed by in `group_by/2`.
 - **Output names** are unique. A second output of the same name is refused with `:repo_invalid_argument`, and `details.output` names it.
+- **A path into a JSON column** (`"metadata.warehouse.zone"`) is an output with the path as its name, in a row or in a child of one. Cones refuse it, as they refuse every expression.
 - **Limits:** `row/1` and `as_cone/1` fail with `:repo_multiple_matches` if the query matches more than one row. A `limit/2` of 1 takes the first.
 - **Associations** apply all their conditions (`where`, `conditions`, `through`, scope keys) to rims, filters and child collections. A child that no longer meets them is not in the reloaded cone.
 

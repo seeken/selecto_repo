@@ -350,6 +350,45 @@ defmodule SelectoRepo.ShapedRowsTest do
       end
     end
 
+    describe "#{adapter}: conditions" do
+      @describetag tags
+
+      test "take a lone filter as they take a list of them", %{session: session} do
+        for {filter, expected} <- [
+              {{:or, [status: "shut", code: "C"]}, [3, 4]},
+              {{:or, [{"status", "shut"}, {"code", "C"}]}, [3, 4]},
+              {{:and, [status: "open", code: "A"]}, [1, 2]},
+              {{:not, {:status, "open"}}, [3]},
+              {{:not, {:or, [status: "shut", code: "C"]}}, [1, 2]},
+              {Selecto.Expr.related_exists("lines"), [1, 3]},
+              {Selecto.Expr.related_exists("lines", {"kind", "bad"}), [1]},
+              {{:status, "shut"}, [3]},
+              {{"customer_id", nil}, [4]}
+            ],
+            wrap <- [& &1, &[&1]] do
+          query = session |> from(["id"]) |> Repo.where(wrap.(filter)) |> Repo.order_by("id")
+          assert {filter, Enum.map(rows!(query), & &1["id"])} == {filter, expected}
+          assert {:ok, cones} = Repo.as_cones(query)
+          assert {filter, Enum.map(cones, & &1.id)} == {filter, expected}
+        end
+
+        query = session |> from(["id"]) |> Repo.where(%{or: [status: "shut", code: "C"]})
+        assert length(rows!(query)) == 2
+      end
+
+      test "of a cone name no to-many relationship, however they do", %{session: session} do
+        for filter <- [
+              {:or, [{"lines.kind", "good"}, {"status", "open"}]},
+              {:not, {"lines.kind", "good"}},
+              {{:upper, "lines.kind"}, "GOOD"},
+              Selecto.Expr.array_contains("lines.kind", ["good"])
+            ] do
+          assert {:error, %Error{code: :repo_query_not_updatable}} =
+                   session |> from(["id"]) |> Repo.where(filter) |> Repo.as_cones()
+        end
+      end
+    end
+
     describe "#{adapter}: grouping" do
       @describetag tags
 

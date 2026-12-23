@@ -278,14 +278,25 @@ defmodule Selecto.Repo.Cone.Spec do
   defp filter_mentions_to_many?({:not, inner}, to_many),
     do: filter_mentions_to_many?(inner, to_many)
 
-  defp filter_mentions_to_many?({field, _val}, to_many) when is_binary(field) or is_atom(field),
-    do: dotted_head_in?(field, to_many)
+  # An EXISTS repeats no row.
+  defp filter_mentions_to_many?(filter, _to_many)
+       when elem(filter, 0) in [:exists, :related_exists],
+       do: false
 
-  defp filter_mentions_to_many?({field, _op, _val}, to_many)
-       when is_binary(field) or is_atom(field),
-       do: dotted_head_in?(field, to_many)
+  defp filter_mentions_to_many?({:udf, _id, args}, to_many), do: reads_to_many?(args, to_many)
 
-  defp filter_mentions_to_many?(_, _), do: false
+  defp filter_mentions_to_many?({op, field, _value}, to_many)
+       when op in [:array_contains, :array_contained, :array_overlap, :array_eq] or
+              op == :json_path_exists,
+       do: reads_to_many?(field, to_many)
+
+  defp filter_mentions_to_many?(filter, to_many) when is_tuple(filter),
+    do: filter |> elem(0) |> reads_to_many?(to_many)
+
+  defp filter_mentions_to_many?(_filter, _to_many), do: false
+
+  defp reads_to_many?(term, to_many),
+    do: term |> references() |> Enum.any?(&dotted_head_in?(&1, to_many))
 
   defp dotted_head_in?(field, to_many) do
     case String.split(to_string(field), ".", parts: 2) do
@@ -323,7 +334,9 @@ defmodule Selecto.Repo.Cone.Spec do
     }
 
     with {:ok, grouped} <-
-           Enum.reduce_while(selected, {:ok, init}, fn item, {:ok, acc} ->
+           selected
+           |> Enum.map(&json_path(&1, source, [assocs, write_rels]))
+           |> Enum.reduce_while({:ok, init}, fn item, {:ok, acc} ->
              classify_select_item(item, acc, known_fields, assocs, schemas, write_rels, mode)
            end),
          {:ok, rims} <- build_rims(grouped.rim_paths, assocs, schemas),
@@ -366,6 +379,22 @@ defmodule Selecto.Repo.Cone.Spec do
        }}
     end
   end
+
+  # A path into a JSON column is an expression with the path as its name. The name of a
+  # relationship in front of a path is always the relationship's.
+  defp json_path(item, source, relationships) when is_atom(item) or is_binary(item) do
+    path = to_string(item)
+
+    with [column, _rest] <- String.split(path, ".", parts: 2),
+         true <- Selecto.Json.json_column?(source, column),
+         false <- Enum.any?(relationships, &find_by_string_key(&1, column)) do
+      {:field, path, path}
+    else
+      _ -> item
+    end
+  end
+
+  defp json_path(item, _source, _relationships), do: item
 
   @doc false
   # Each selected expression with the name of its output.

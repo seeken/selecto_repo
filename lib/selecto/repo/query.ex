@@ -54,32 +54,26 @@ defmodule Selecto.Repo.Query do
     %{query | selected: query.selected ++ [field]}
   end
 
+  @doc """
+  Adds conditions, all of which must hold: `{field, value}`, a filter from `Selecto.Expr`,
+  or a map or list of these. A field is an atom or a string, also inside `:and`, `:or` and
+  `:not`.
+
+      Repo.where(query, status: "open")
+      Repo.where(query, {:or, [status: "open", status: "new"]})
+      Repo.where(query, Selecto.Expr.related_exists("lines"))
+
+  An atom that names a filter, as `:or` before a list does, is that filter. Give a field of
+  such a name as a string.
+  """
   @spec where(t(), map() | keyword() | tuple() | list()) :: t()
-  def where(%__MODULE__{} = query, filters) when is_map(filters) do
-    tuples = Enum.map(filters, fn {k, v} -> {to_string(k), v} end)
-    %{query | filters: query.filters ++ tuples}
-  end
+  def where(%__MODULE__{} = query, filters) when is_map(filters),
+    do: where(query, Map.to_list(filters))
 
-  def where(%__MODULE__{} = query, filters) when is_list(filters) do
-    tuples =
-      Enum.map(filters, fn
-        {k, v} when is_atom(k) -> {Atom.to_string(k), v}
-        other -> other
-      end)
+  def where(%__MODULE__{} = query, filters) when is_list(filters),
+    do: %{query | filters: query.filters ++ Enum.map(filters, &normalize_filter/1)}
 
-    %{query | filters: query.filters ++ tuples}
-  end
-
-  def where(%__MODULE__{} = query, filter) when is_tuple(filter) do
-    normalized =
-      case filter do
-        {k, v} when is_atom(k) -> {Atom.to_string(k), v}
-        {k, op, v} when is_atom(k) -> {Atom.to_string(k), op, v}
-        other -> other
-      end
-
-    %{query | filters: query.filters ++ [normalized]}
-  end
+  def where(%__MODULE__{} = query, filter) when is_tuple(filter), do: where(query, [filter])
 
   @doc """
   Sorts by a field, `{field, direction}`, `direction: field`, a sort from `Selecto.Expr`, or a
@@ -134,6 +128,34 @@ defmodule Selecto.Repo.Query do
   def offset(%__MODULE__{} = query, count) when is_integer(count) and count >= 0 do
     %{query | offset: count}
   end
+
+  # Filters of three parts or, for `:exists`, two, that do not start with a field.
+  @operators [
+    :related_exists,
+    :exists,
+    :array_contains,
+    :array_contained,
+    :array_overlap,
+    :array_eq,
+    :json_path_exists,
+    :udf
+  ]
+
+  defp normalize_filter({op, filters}) when op in [:and, :or] and is_list(filters),
+    do: {op, Enum.map(filters, &normalize_filter/1)}
+
+  defp normalize_filter({:not, filter}) when is_tuple(filter),
+    do: {:not, normalize_filter(filter)}
+
+  defp normalize_filter({:exists, %Selecto{}} = filter), do: filter
+  defp normalize_filter({:related_exists, _path} = filter), do: filter
+  defp normalize_filter({op, _, _} = filter) when op in @operators, do: filter
+  defp normalize_filter({field, value}) when is_atom(field), do: {Atom.to_string(field), value}
+
+  defp normalize_filter({field, op, value}) when is_atom(field),
+    do: {Atom.to_string(field), op, value}
+
+  defp normalize_filter(filter), do: filter
 
   # `{field, direction}`, or `direction: field` as in a keyword list.
   defp normalize_order({field, dir}) do
