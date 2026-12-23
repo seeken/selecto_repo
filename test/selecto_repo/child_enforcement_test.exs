@@ -331,28 +331,23 @@ defmodule SelectoRepo.ChildEnforcementTest do
         unique = groups.(%{write: %{modes: [:delta], unique_by: [[:sku]]}})
         new = %{"sku" => "N"}
 
-        # Selecto cannot compare the tenant of stored SQLite rows in memory, so there it
-        # refuses every change to a tenant's bounded collection.
-        postgres? = context.adapter == @postgres
-        changed = if postgres?, do: :invalid_graph, else: :required_data_rule_pending
-
         assert_refused(context, [
           {"max", :repo_invalid_argument,
            fn -> update(session, groups.(%{max_items: 2}), insert()) end},
           {"max create", :repo_invalid_argument,
            fn -> create(session, groups.(%{max_items: 1}), [new, new]) end},
-          {"min", changed, fn -> update(session, groups.(%{min_items: 2}), delete()) end},
+          {"min", :invalid_graph, fn -> update(session, groups.(%{min_items: 2}), delete()) end},
           {"min create", :invalid_graph,
            fn -> create(session, groups.(%{min_items: 2}), [new]) end},
-          {"unique insert", changed, fn -> update(session, unique, insert(%{"sku" => "A"})) end},
-          {"unique update", changed, fn -> update(session, unique, change(%{"sku" => "B"})) end},
+          {"unique insert", :invalid_graph,
+           fn -> update(session, unique, insert(%{"sku" => "A"})) end},
+          {"unique update", :invalid_graph,
+           fn -> update(session, unique, change(%{"sku" => "B"})) end},
           {"unique create", :invalid_graph, fn -> create(session, unique, [new, new]) end}
         ])
 
-        if postgres? do
-          assert {:ok, _} = update(session, unique, change(%{"sku" => "Z"}))
-          assert {:ok, _} = update(session, groups.(%{min_items: 1}), delete())
-        end
+        assert {:ok, _} = update(session, unique, change(%{"sku" => "Z"}))
+        assert {:ok, _} = update(session, groups.(%{min_items: 1}), delete())
       end
 
       test "counts rows added since the cone was loaded", %{session: session} = context do

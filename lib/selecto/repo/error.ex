@@ -47,6 +47,7 @@ defmodule Selecto.Repo.Error do
     row_revision_mismatch: 422,
     validation_failed: 422,
     data_rule_failed: 422,
+    invalid_value: 422,
     required_data_rule_pending: 422,
 
     # 400 Bad Request

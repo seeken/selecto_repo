@@ -20,6 +20,10 @@ Domain-governed repository, read-only shaped projections, and editable cones for
 
 `Selecto.Repo.Registry` describes how `rim/3` and `owned/3` combine domains, and how a related domain's `required_filters` and redactions apply.
 
+## What a write takes
+
+A map or list given for a scalar field, or a map as an element of an array of scalars, is refused with `:invalid_value` (422) before the first write, for the root and for every child, by `preview/1` too. Fields of type `:json`, `:jsonb` and `:map` take maps and lists, and an expression built with `SelectoUpdato.Mutation` is a value of any scalar field.
+
 `:max_items` on a relationship also counts rows that others added after the cone was loaded.
 
 ## Development

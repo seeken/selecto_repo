@@ -1089,7 +1089,7 @@ defmodule Selecto.Repo.Cone.Diff do
   def values_equal?(a, b, type) when type in [:integer, :bigint, :decimal, :float, :number] do
     case {to_decimal(a), to_decimal(b)} do
       {{:ok, da}, {:ok, db}} -> Decimal.compare(da, db) == :eq
-      _ -> to_string(a) == to_string(b)
+      _ -> a == b
     end
   end
 
