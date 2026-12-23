@@ -390,6 +390,52 @@ defmodule SelectoRepo.ChildEnforcementTest do
         assert {:ok, _} = update(session, groups, insert(%{"vendor_id" => 1}))
       end
 
+      test "takes the key of its tenant's row only", %{session: session} = context do
+        vendor = %{
+          queryable: :vendors,
+          field: :vendor,
+          owner_key: :id,
+          related_key: :id,
+          cardinality: :one
+        }
+
+        vendors = build("vendors", id: :integer, tenant_id: :integer).source
+
+        groups =
+          items()
+          |> put_in([:writes, :fields, :id], %{insertable: true})
+          |> put_in([:source, :associations], %{vendor: vendor})
+          |> Map.put(:schemas, %{vendors: vendors})
+          |> groups()
+          |> put_in([:schemas, :vendors], vendors)
+
+        code = :cardinality_mismatch
+
+        assert_refused(context, [
+          {"insert", code, fn -> update(session, groups, insert(%{"id" => 2})) end},
+          {"create", code, fn -> create(session, groups, [%{"id" => 2}]) end}
+        ])
+
+        assert {:ok, _} = update(session, groups, insert(%{"id" => 1}))
+      end
+
+      test "is not written for another tenant's cone", %{session: session} = context do
+        other = session(context.adapter, context.conn, tenant: 9)
+        cone = cone!(session, groups(items()))
+
+        assert_refused(
+          context,
+          for {name, delta} <- [
+                {"insert", insert()},
+                {"update", change(%{"qty" => 5})},
+                {"delete", delete()}
+              ] do
+            {name, :cardinality_mismatch,
+             fn -> Repo.update_cone(cone, %{"items" => delta}, session: other) end}
+          end
+        )
+      end
+
       test "keeps decimals and times exact", %{session: session} do
         values = %{
           "price" => Decimal.new("99999.1234"),
