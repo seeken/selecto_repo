@@ -111,14 +111,16 @@ defmodule Selecto.Repo.Session do
   nothing on that root could limit the joined rows to the tenant.
 
   Pass `:write` as `mode` for an engine that writes. A foreign key written there
-  has to name a row of the tenant, whatever condition its rim is read with.
+  has to name a row of the tenant, whatever condition its rim is read with. A tenant
+  session writes a root without a tenant field only if its domain has
+  `writes: %{scope: %{shared: true}}`.
   """
   @spec engine(t(), atom() | String.t() | map(), :read | :write) ::
           {:ok, Selecto.t()} | {:error, Selecto.Error.t()}
   def engine(%__MODULE__{} = session, domain_or_key, mode \\ :read) do
     with {:ok, domain} <- fetch_domain(session, domain_or_key),
          {:ok, base} <- configure_engine(session, domain, mode),
-         {:ok, scoped} <- apply_tenant(base, session) do
+         {:ok, scoped} <- apply_tenant(base, session, mode) do
       case session.tx_engine do
         nil -> {:ok, scoped}
         tx_engine -> Selecto.join_transaction(scoped, tx_engine)
@@ -169,11 +171,16 @@ defmodule Selecto.Repo.Session do
     )
   end
 
-  defp apply_tenant(selecto, %__MODULE__{unscoped?: true}), do: {:ok, selecto}
+  defp apply_tenant(selecto, %__MODULE__{unscoped?: true}, _mode), do: {:ok, selecto}
 
-  defp apply_tenant(selecto, %__MODULE__{tenant: tenant}) when is_map(tenant) do
+  defp apply_tenant(selecto, %__MODULE__{tenant: tenant}, mode) when is_map(tenant) do
     cond do
       has_tenant_field?(selecto.domain) ->
+        {:ok, Selecto.with_tenant(selecto, tenant)}
+
+      # Selecto refuses the write unless the domain says that all tenants share the
+      # table, and limits its children and references by the tenant.
+      mode == :write and is_nil(bound_prefix(tenant)) ->
         {:ok, Selecto.with_tenant(selecto, tenant)}
 
       # A prefix routes every relation to the tenant's own schema. Without one,
@@ -191,7 +198,7 @@ defmodule Selecto.Repo.Session do
     end
   end
 
-  defp apply_tenant(_selecto, %__MODULE__{}) do
+  defp apply_tenant(_selecto, %__MODULE__{}, _mode) do
     Error.error(:missing_tenant_scope, "session has no tenant context and is not unscoped")
   end
 

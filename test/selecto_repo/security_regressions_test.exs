@@ -132,6 +132,7 @@ defmodule SelectoRepo.SecurityRegressionsTest do
         )
 
     def countries, do: build("countries", :id, id: :integer, name: :string)
+    def shared_countries, do: put_in(countries(), [:writes, :scope], %{shared: true})
   end
 
   defmodule ShopRegistry do
@@ -149,6 +150,7 @@ defmodule SelectoRepo.SecurityRegressionsTest do
     domain(:customers, &Domains.customers/0)
     domain(:write_scoped_customers, &Domains.write_scoped_customers/0)
     domain(:countries, &Domains.countries/0)
+    domain(:shared_countries, &Domains.shared_countries/0)
 
     rim(:orders, :customer, domain: :customers, keys: [customer_id: :id])
     rim(:shared_orders, :customer, domain: :customers, keys: [customer_id: :id])
@@ -340,6 +342,31 @@ defmodule SelectoRepo.SecurityRegressionsTest do
     test "shared roots and unscoped sessions still read", %{conn: conn, session: session} do
       assert ids(session, :countries) == [1]
       assert ids(session(conn, unscoped: true), :shared_orders) == [1, 2, 3]
+    end
+
+    test "a tenant session writes a shared root only where the domain says so", %{
+      conn: conn,
+      session: session
+    } do
+      attrs = %{"name" => "Norway"}
+
+      assert {:error, %{type: :missing_tenant_scope}} =
+               Repo.create_cone(session, :countries, attrs)
+
+      cone = cone!(session, :countries, 1, ~w(id name))
+
+      assert {:error, %{type: :missing_tenant_scope}} =
+               Repo.update_cone(cone, %{"name" => "Changed"}, session: session)
+
+      assert ids(session, :countries) == [1]
+      assert {:ok, _row} = Repo.create_cone(session, :shared_countries, attrs)
+
+      cone = cone!(session, :shared_countries, 1, ~w(id name))
+      assert {:ok, _cone} = Repo.update_cone(cone, %{"name" => "Changed"}, session: session)
+
+      unscoped = session(conn, unscoped: true)
+      assert {:ok, _row} = Repo.create_cone(unscoped, :countries, %{"name" => "Chile"})
+      assert ids(session, :countries) == [1, 2, 3]
     end
 
     test "trusted prefixes and required filters are kept on shared roots", %{conn: conn} do
