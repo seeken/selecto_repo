@@ -321,8 +321,9 @@ defmodule Selecto.Repo.Registry do
     end
   end
 
-  # A domain can list redacted fields beside its source. They have to sit on the
-  # relation itself before that is read under another domain.
+  # A domain can list redacted fields beside its source. Those of its own relation
+  # have to sit on it before that is read under another domain; those on a path to
+  # a joined one are carried along (`carry_redactions/3`).
   defp normalize_redactions(domain, key) do
     case Redaction.normalize(domain) do
       {:ok, normalized} ->
@@ -331,6 +332,22 @@ defmodule Selecto.Repo.Registry do
       {:error, errors} ->
         raise ArgumentError,
               "domain #{inspect(key)} redacts unknown fields: #{inspect(errors)}"
+    end
+  end
+
+  # The paths a related domain withholds, as seen from the domain that reads it.
+  defp carry_redactions(domain, rel, related) do
+    case Redaction.below(related, []) do
+      [] ->
+        domain
+
+      paths ->
+        Map.update(
+          domain,
+          :redact_fields,
+          Enum.map(paths, &"#{rel}.#{&1}"),
+          &Enum.uniq(List.wrap(&1) ++ Enum.map(paths, fn path -> "#{rel}.#{path}" end))
+        )
     end
   end
 
@@ -373,6 +390,7 @@ defmodule Selecto.Repo.Registry do
               |> merge_schemas!(%{rel => schema_entry}, parent_key)
             end)
             |> put_named([:joins], rel, join_entry)
+            |> carry_redactions(rel, target_domain)
 
           {:cont, {:ok, updated}}
 
@@ -443,6 +461,7 @@ defmodule Selecto.Repo.Registry do
             end)
             |> put_named([:joins], rel, join_entry)
             |> put_named([:writes, :relationships], rel, rel_spec)
+            |> carry_redactions(rel, child_domain)
 
           {:cont, {:ok, updated}}
 
