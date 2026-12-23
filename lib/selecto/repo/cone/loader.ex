@@ -169,21 +169,58 @@ defmodule Selecto.Repo.Cone.Loader do
 
   # Which child belongs to which parent, by the association that Selecto joins.
   defp fetch_pairs(session, spec, child_cfg, parent_ids) do
+    with {:ok, engine} <- joined(session, spec, child_cfg),
+         {:ok, {pairs, _columns, _aliases}} <-
+           engine
+           |> Selecto.select([spec.primary_key, child_field(child_cfg)])
+           |> Selecto.filter([{spec.primary_key, {:in, parent_ids}}])
+           |> Selecto.execute() do
+      {:ok,
+       pairs |> Enum.map(&Enum.to_list/1) |> Enum.reject(&is_nil(List.last(&1))) |> Enum.uniq()}
+    end
+  end
+
+  @doc "The query for the children that the association takes to one parent."
+  @spec members(Session.t(), Spec.t(), map(), term()) ::
+          {:ok, Selecto.t()} | {:error, Selecto.Error.t()}
+  def members(session, spec, child_cfg, parent_id) do
+    with {:ok, engine} <- joined(session, spec, child_cfg) do
+      {:ok,
+       engine
+       |> Selecto.select([child_field(child_cfg)])
+       |> Selecto.filter([{spec.primary_key, parent_id}])}
+    end
+  end
+
+  @doc "Refuses keys of rows that are not among the parent's children."
+  @spec ensure_members(Session.t(), Spec.t(), map(), term(), [term()]) ::
+          :ok | {:error, Selecto.Error.t()}
+  def ensure_members(session, spec, child_cfg, parent_id, keys) do
+    with {:ok, pairs} <- fetch_pairs(session, spec, child_cfg, [parent_id]) do
+      case keys -- Enum.map(pairs, &List.last/1) do
+        [] ->
+          :ok
+
+        left ->
+          Selecto.Repo.Error.error(
+            :cardinality_mismatch,
+            "a row is no longer in child collection '#{child_cfg.name}'",
+            %{relationship: child_cfg.name, ids: left}
+          )
+      end
+    end
+  end
+
+  defp child_field(child_cfg), do: "#{child_cfg.name}.#{child_cfg.spec.primary_key}"
+
+  defp joined(session, spec, child_cfg) do
     %{name: name, link: {:association, _association}} = child_cfg
     joins = Map.get(spec.domain, :joins) || %{}
     join = Spec.find_by_string_key(joins, name) || %{type: :left, name: name}
     key = Enum.find(Map.keys(spec.domain.source.associations), &(to_string(&1) == name))
     domain = Map.put(spec.domain, :joins, %{key => Map.delete(join, :joins)})
 
-    with {:ok, engine} <- Session.engine(session, domain),
-         {:ok, {pairs, _columns, _aliases}} <-
-           engine
-           |> Selecto.select([spec.primary_key, "#{name}.#{child_cfg.spec.primary_key}"])
-           |> Selecto.filter([{spec.primary_key, {:in, parent_ids}}])
-           |> Selecto.execute() do
-      {:ok,
-       pairs |> Enum.map(&Enum.to_list/1) |> Enum.reject(&is_nil(List.last(&1))) |> Enum.uniq()}
-    end
+    Session.engine(session, domain)
   end
 
   defp fetch_children(_session, _child_cfg, _key, [], _mode), do: {:ok, []}
@@ -193,13 +230,13 @@ defmodule Selecto.Repo.Cone.Loader do
 
     query = %Query{
       session: session,
-      domain_key: child_cfg.domain,
+      domain_key: spec.domain,
       filters: [{key, {:in, ids}}],
       orders: [{spec.primary_key, :asc}]
     }
 
     with {:ok, {rows, revs, nested_revs}} <-
-           fetch_level(session, child_cfg.domain, spec, query, mode) do
+           fetch_level(session, spec.domain, spec, query, mode) do
       {:ok,
        rows
        |> Enum.with_index()

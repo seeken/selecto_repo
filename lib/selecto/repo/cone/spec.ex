@@ -4,6 +4,7 @@ defmodule Selecto.Repo.Cone.Spec do
   apex / rim / owned-child tree, enforcing static cone-editability rules.
   """
 
+  alias Selecto.Domain.Redaction
   alias Selecto.Repo.{Error, Query, Registry}
 
   @type rim_spec :: %{
@@ -571,7 +572,13 @@ defmodule Selecto.Repo.Cone.Spec do
 
       case resolve_child_domain(rel_name, write_rel, assoc, parent_domain) do
         {:ok, child_domain, parent_key, child_key, writable?} ->
-          case build_for_domain(child_domain, sub_paths, mode) do
+          read_domain = withhold(child_domain, Redaction.below(parent_domain, [rel_name]))
+
+          with :ok <- validate_readable_keys(read_domain, child_key, rel_name),
+               {:ok, spec} <- build_for_domain(read_domain, sub_paths, mode) do
+            {:ok, spec}
+          end
+          |> case do
             {:ok, child_spec} ->
               link = child_link(assoc, write_rel)
 
@@ -609,6 +616,29 @@ defmodule Selecto.Repo.Cone.Spec do
           {:halt, err}
       end
     end)
+  end
+
+  # What the parent withholds below its path to the children.
+  defp withhold(child_domain, []), do: child_domain
+
+  defp withhold(child_domain, names),
+    do: Map.update(child_domain, :redact_fields, names, &Redaction.union(&1, names))
+
+  # A row of a collection is found by these keys, and shows its own.
+  defp validate_readable_keys(domain, child_key, rel_name) do
+    withheld = Redaction.root_fields(domain)
+
+    case Enum.find([domain.source.primary_key, child_key], &(to_string(&1) in withheld)) do
+      nil ->
+        :ok
+
+      key ->
+        Error.error(
+          :repo_invalid_argument,
+          "child collection '#{rel_name}' needs its key '#{key}', which the domain withholds",
+          %{relationship: rel_name, field: to_string(key), reason: :withheld_key}
+        )
+    end
   end
 
   @key_properties [:queryable, :field, :owner_key, :related_key, :cardinality, :name, :write]
@@ -686,8 +716,8 @@ defmodule Selecto.Repo.Cone.Spec do
 
   # Selecto refuses a selection of redacted fields.
   defp default_fields(domain) do
-    redacted = domain.source |> Map.get(:redact_fields) |> List.wrap() |> Enum.map(&to_string/1)
-    Enum.map(domain.source.fields, &to_string/1) -- redacted
+    withheld = Redaction.root_fields(domain)
+    domain.source.fields |> Enum.map(&to_string/1) |> Enum.reject(&(&1 in withheld))
   end
 
   @doc false

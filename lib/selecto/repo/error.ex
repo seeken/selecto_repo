@@ -59,6 +59,11 @@ defmodule Selecto.Repo.Error do
     invalid_query: 400
   }
 
+  # Selecto gives some codes as strings.
+  @http_status_by_name Map.new(@http_status, fn {code, status} ->
+                         {Atom.to_string(code), status}
+                       end)
+
   @spec error(atom(), String.t(), map()) :: {:error, Error.t()}
   def error(code, message, details \\ %{}) when is_atom(code) and is_binary(message) do
     {:error, build(code, message, details)}
@@ -71,7 +76,9 @@ defmodule Selecto.Repo.Error do
   end
 
   @spec http_status(Error.t() | term()) :: pos_integer()
-  def http_status(%Error{code: code}) when is_atom(code), do: Map.get(@http_status, code, 500)
+  def http_status(%Error{code: code}) when is_atom(code) or is_binary(code),
+    do: Map.get(@http_status_by_name, to_string(code), 500)
+
   def http_status(_other), do: 500
 
   @spec http_payload(Error.t() | term()) :: map()

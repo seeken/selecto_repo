@@ -17,7 +17,8 @@ Domain-governed repository, read-only shaped projections, and editable cones for
 - **Output names** are unique. A second output of the same name is refused with `:repo_invalid_argument`, and `details.output` names it.
 - **A path into a JSON column** (`"metadata.warehouse.zone"`) is an output with the path as its name, in a row or in a child of one. Cones refuse it, as they refuse every expression.
 - **Limits:** `row/1` and `as_cone/1` fail with `:repo_multiple_matches` if the query matches more than one row. A `limit/2` of 1 takes the first.
-- **Associations** apply all their conditions (`where`, `conditions`, `through`, scope keys) to rims, filters and child collections. A child that no longer meets them is not in the reloaded cone.
+- **Withheld fields:** `rows/1`, `where/2`, `order_by/2` and cones refuse a field that the domain withholds (`redact_fields`, or `hidden`, `internal` or `redacted` in its `columns`), also when the host's own code names it. This differs from the ORMs for Perl and other languages, where a read-only query and a native filter of the host may read such a field.
+- **Associations** apply all their conditions (`where`, `conditions`, `through`, scope keys) to rims, filters and child collections. A child that no longer meets them is not in the reloaded cone. The statement that updates or deletes such a child contains them as well: if another session has taken the child out of the association since the cone was loaded, the write is refused with `:cardinality_mismatch` (409). If the same update also writes the table that a `through` names, as a collection of its own, the children are compared just before the write.
 
 `Selecto.Repo.Registry` describes how `rim/3` and `owned/3` combine domains, and how a related domain's `required_filters` and redactions apply.
 
@@ -37,3 +38,5 @@ mise run test:db        # run full suite including :postgres concurrency tests
 mise run pg:ram:stop    # stop and detach RAM PostgreSQL
 mise run pg:ram:status  # confirm STOPPED
 ```
+
+`mise run test:db` names its server itself. To run `mix test --include postgres` on another one, set `SELECTO_POSTGRES_TEST_URL`, or `SELECTO_POSTGRES_TEST_HOST` and `SELECTO_POSTGRES_TEST_PORT`. There is no default: without a server the tests refuse to start.

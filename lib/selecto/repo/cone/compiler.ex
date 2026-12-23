@@ -7,6 +7,7 @@ defmodule Selecto.Repo.Cone.Compiler do
 
   alias Selecto.Repo.{Cone, Plan, Query, Session}
   alias Selecto.Repo.Cone.{Diff, Loader}
+  alias Selecto.Write.Members
 
   @spec prepare(Cone.t(), map(), keyword()) :: {:ok, Plan.t()} | {:error, Selecto.Error.t()}
   def prepare(%Cone{} = cone, edit, opts \\ []) when is_map(edit) and is_list(opts) do
@@ -88,9 +89,71 @@ defmodule Selecto.Repo.Cone.Compiler do
           SelectoUpdato.anchor(op, nested_payload)
         end
 
-      {:ok, op}
+      with {:ok, members} <- members(session, cone.spec, [], [{cone.id, diff.children}]),
+           do: {:ok, %{op | members: members}}
     end
   end
+
+  # The statement of a child that its association takes to the parent by more than their
+  # keys contains that association, so it sees what others committed since the load.
+  defp members(session, spec, path, parents) do
+    edits = for {id, deltas} <- parents, {name, delta} <- deltas, do: {id, name, delta, deltas}
+
+    Enum.reduce_while(edits, {:ok, []}, fn {parent_id, name, delta, deltas}, {:ok, acc} ->
+      child = Map.fetch!(spec.children, name)
+      path = path ++ [name]
+      nested = Map.keys(child.spec.children)
+      parents = for row <- delta.update, do: {row[child.spec.primary_key], Map.take(row, nested)}
+      rejoined? = Enum.any?(deltas, fn {other, _} -> joins?(child, spec.children[other]) end)
+
+      with {:ok, own} <- own_members(session, spec, child, path, parent_id, delta, rejoined?),
+           {:ok, below} <- members(session, child.spec, path, parents) do
+        {:cont, {:ok, acc ++ own ++ below}}
+      else
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp own_members(_session, _spec, %{link: :key}, _path, _parent_id, _delta, _rejoined?),
+    do: {:ok, []}
+
+  defp own_members(session, spec, child, path, parent_id, delta, rejoined?) do
+    key = child.spec.primary_key
+    keys = Enum.map(delta.update ++ delta.delete, & &1[key])
+
+    cond do
+      keys == [] ->
+        {:ok, []}
+
+      # The same update writes the table in between too, perhaps before the children.
+      rejoined? ->
+        with :ok <- Loader.ensure_members(session, spec, child, parent_id, keys), do: {:ok, []}
+
+      true ->
+        with {:ok, query} <- Loader.members(session, spec, child, parent_id),
+             {:ok, members} <- Members.new(query),
+             do: {:ok, [%{path: path, field: key, keys: keys, members: members}]}
+    end
+  end
+
+  # Whether the rows of `other` are those between the parent and the child.
+  defp joins?(%{link: {:association, association}}, other) do
+    case association[:through] || association[:join_through] do
+      nil ->
+        false
+
+      %{} = through ->
+        table(through[:table] || through["table"]) == table(other.domain.source.source_table)
+
+      name ->
+        table(name) == table(other.domain.source.source_table)
+    end
+  end
+
+  defp joins?(_child, _other), do: false
+
+  defp table(name), do: name |> to_string() |> String.split(".") |> List.last()
 
   defp build_nested_payload(children_map) do
     Map.new(children_map, fn {rel_name, delta} ->

@@ -324,11 +324,13 @@ defmodule Selecto.Repo.Cone.Diff do
 
         MapSet.member?(source_fields, key) ->
           base_val = Map.get(baseline, key)
+          # A cone never has a withheld field, so any value for one is a change.
+          withheld? = key in Selecto.Domain.Redaction.root_fields(domain)
 
-          if values_equal?(base_val, val, Map.get(field_types, key)) do
+          if not withheld? and values_equal?(base_val, val, Map.get(field_types, key)) do
             {:cont, {:ok, {scalars, kids}}}
           else
-            check_field_updatable(key, spec, write_fields, path)
+            check_field_updatable(key, spec, write_fields, path, withheld?)
             |> case do
               :ok -> {:cont, {:ok, {Map.put(scalars, key, val), kids}}}
               {:error, _} = err -> {:halt, err}
@@ -346,11 +348,11 @@ defmodule Selecto.Repo.Cone.Diff do
     end
   end
 
-  defp check_field_updatable(field, %Spec{} = spec, write_fields, path) do
+  defp check_field_updatable(field, %Spec{} = spec, write_fields, path, withheld?) do
     fspec = Spec.find_by_string_key(write_fields, field)
 
     cond do
-      not MapSet.member?(spec.selected_root_fields, field) ->
+      not withheld? and not MapSet.member?(spec.selected_root_fields, field) ->
         Error.error(
           :repo_field_not_updatable,
           "field '#{field}' was not selected in this cone and cannot be updated",
