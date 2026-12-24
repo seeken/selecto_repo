@@ -115,6 +115,31 @@ defmodule SelectoRepo.AssociationWritesTest do
         end
       end
 
+      test "a child that the write takes out of it, or a new one outside it, is refused",
+           context do
+        for {name, inside, outside} <- [
+              {"good_lines", %{"kind" => "good"}, %{"kind" => "bad"}},
+              {"current_lines", %{"from_day" => ~D[2026-01-05]}, %{"from_day" => ~D[2026-01-06]}}
+            ] do
+          fields = for field <- Map.keys(inside), do: "#{name}.#{field}"
+          update = &%{"update" => [Map.put(&1, "id", 11)]}
+          create = &%{"create" => [Map.merge(&1, %{"id" => 12, "sku" => "new"})]}
+
+          for edit <- [update, create] do
+            before = read(context, "SELECT * FROM lines ORDER BY id")
+
+            assert 409 ==
+                     status(update(context, find(context, name, fields), name, edit.(outside)))
+
+            assert read(context, "SELECT * FROM lines ORDER BY id") == before
+            assert {:ok, _} = update(context, find(context, name, fields), name, edit.(inside))
+          end
+
+          context.exec.("DELETE FROM lines WHERE id = 12")
+          context.exec.("UPDATE lines SET kind = 'good', from_day = '2026-01-01'")
+        end
+      end
+
       test "so is a child of a child", context do
         edit = %{"update" => [%{"id" => 10, "sku" => "new", "good_parts" => hd_edit(20)}]}
         name = "good_lines"
@@ -319,9 +344,9 @@ defmodule SelectoRepo.AssociationWritesTest do
   defp domain(table, columns, associations, relationships) do
     fields =
       for {field, _type} <- columns,
-          field not in [:id, :tenant_id],
+          field != :tenant_id,
           into: %{},
-          do: {field, %{insertable: true, updatable: true}}
+          do: {field, %{insertable: true, updatable: field != :id}}
 
     schemas = %{
       lines: relation("lines", line_columns(), %{}),

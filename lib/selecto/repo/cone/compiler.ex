@@ -6,7 +6,7 @@ defmodule Selecto.Repo.Cone.Compiler do
   """
 
   alias Selecto.Repo.{Cone, Plan, Query, Session}
-  alias Selecto.Repo.Cone.{Diff, Loader}
+  alias Selecto.Repo.Cone.{Diff, Loader, Spec}
   alias Selecto.Write.Members
 
   @spec prepare(Cone.t(), map(), keyword()) :: {:ok, Plan.t()} | {:error, Selecto.Error.t()}
@@ -94,8 +94,9 @@ defmodule Selecto.Repo.Cone.Compiler do
     end
   end
 
-  # The statement of a child that its association takes to the parent by more than their
-  # keys contains that association, so it sees what others committed since the load.
+  # A write below a parent holds each child against the `where` and the `conditions` of
+  # its association by itself. An association with a scope key or a table in between is
+  # put into the child's statement here, which so sees what others committed since the load.
   defp members(session, spec, path, parents) do
     edits = for {id, deltas} <- parents, {name, delta} <- deltas, do: {id, name, delta, deltas}
 
@@ -123,7 +124,7 @@ defmodule Selecto.Repo.Cone.Compiler do
     keys = Enum.map(delta.update ++ delta.delete, & &1[key])
 
     cond do
-      keys == [] ->
+      keys == [] or Spec.conditions_only?(child) ->
         {:ok, []}
 
       # The same update writes the table in between too, perhaps before the children.

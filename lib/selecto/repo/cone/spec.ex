@@ -643,6 +643,7 @@ defmodule Selecto.Repo.Cone.Spec do
 
   @key_properties [:queryable, :field, :owner_key, :related_key, :cardinality, :name, :write]
   @key_properties @key_properties ++ Enum.map(@key_properties, &Atom.to_string/1)
+  @conditions [:where, :conditions, "where", "conditions"]
 
   # An association that says more than which keys match (a condition, a scope key, a
   # table in between) has to pick the children itself.
@@ -659,6 +660,13 @@ defmodule Selecto.Repo.Cone.Spec do
   end
 
   defp child_link(_assoc, _write_rel), do: :key
+
+  @doc false
+  # Whether the association adds nothing to the keys but a `where` and `conditions`.
+  def conditions_only?(%{link: {:association, association}}),
+    do: Map.drop(association, @key_properties ++ @conditions) == %{}
+
+  def conditions_only?(_child), do: false
 
   defp resolve_child_domain(rel_name, write_rel, assoc, parent_domain) do
     cond do
