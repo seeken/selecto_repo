@@ -332,11 +332,10 @@ defmodule SelectoRepo.SecurityRegressionsTest do
       end
     end
 
-    test "a root whose own tenant is declared only in writes never reads unscoped", %{
+    test "a root whose own tenant is declared only in writes reads its own rows", %{
       session: session
     } do
-      assert {:error, %Error{}} =
-               session |> Repo.from(:write_scoped_customers) |> Repo.select(["id"]) |> Repo.rows()
+      assert ids(session, :write_scoped_customers) == [1]
     end
 
     test "shared roots and unscoped sessions still read", %{conn: conn, session: session} do
