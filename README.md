@@ -26,6 +26,8 @@ Domain-governed repository, read-only shaped projections, and editable cones for
 
 A map or list given for a scalar field, or a map as an element of an array of scalars, is refused with `:invalid_value` (422) before the first write, for the root and for every child, by `preview/1` too. Fields of type `:json`, `:jsonb` and `:map` take maps and lists, and an expression built with `SelectoUpdato.Mutation` is a value of any scalar field.
 
+A write whose `COMMIT` got no answer fails with `:transaction_outcome_unknown` (500): the connection was lost and the write may have been saved, so load the cone again before another attempt. `Selecto.Repo.Error.http_payload/1` gives this code to the client; it hides every other server error.
+
 `:max_items` on a relationship also counts rows that others added after the cone was loaded.
 
 ## Development

@@ -231,6 +231,67 @@ defmodule SelectoRepo.PostgresConcurrencyTest do
     res
   end
 
+  describe "a cone whose COMMIT fails" do
+    # Needs the PostgreSQL server: what it does when a new choice commits.
+    defp on_commit(conn, statement) do
+      exec!(
+        conn,
+        "CREATE FUNCTION choices_commit() RETURNS trigger LANGUAGE plpgsql AS " <>
+          "$$ BEGIN #{statement}; RETURN NULL; END $$"
+      )
+
+      exec!(
+        conn,
+        "CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT ON pg_choices " <>
+          "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION choices_commit()"
+      )
+    end
+
+    defp add_choice(session, group_id) do
+      {:ok, cone} =
+        session
+        |> Repo.from(:pg_groups)
+        |> Repo.select(~w(id name version choices.id choices.name))
+        |> Repo.as_cone(group_id)
+
+      Repo.update_cone(
+        cone,
+        %{"choices" => %{"create" => [%{"name" => "Vegan"}]}},
+        session: session,
+        if_match: cone.row_revision
+      )
+    end
+
+    @tag :capture_log
+    test "without an answer says that it may have been saved", ctx do
+      on_commit(ctx.conn_a, "PERFORM pg_terminate_backend(pg_backend_pid())")
+
+      assert {:error, %Error{code: :transaction_outcome_unknown} = error} =
+               add_choice(ctx.session_b, ctx.group_id)
+
+      assert Repo.Error.http_status(error) == 500
+
+      assert Repo.Error.http_payload(error) == %{
+               error: %{
+                 code: "transaction_outcome_unknown",
+                 message:
+                   "The connection was lost while the write was being saved. It may have been saved.",
+                 details: %{transaction_state: :unknown}
+               }
+             }
+    end
+
+    @tag :capture_log
+    test "with a refusal is an ordinary failure", ctx do
+      on_commit(ctx.conn_a, "RAISE EXCEPTION 'secret' USING ERRCODE = '23503'")
+      assert {:error, error} = add_choice(ctx.session_b, ctx.group_id)
+      refute error.code == :transaction_outcome_unknown
+      refute inspect(error) =~ "secret"
+
+      assert %{rows: [[1]]} = exec!(ctx.conn_a, "SELECT count(*) FROM pg_choices")
+    end
+  end
+
   test "two-session stale concurrency, child-only anchor without parent trigger, and cross-tenant refusal",
        %{
          conn_a: conn_a,

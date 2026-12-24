@@ -56,7 +56,10 @@ defmodule Selecto.Repo.Error do
     repo_invalid_cursor: 400,
     repo_unordered_first: 400,
     repo_unordered_page: 400,
-    invalid_query: 400
+    invalid_query: 400,
+
+    # 500 Internal Server Error: COMMIT got no answer, so the write may have been saved
+    transaction_outcome_unknown: 500
   }
 
   # Selecto gives some codes as strings.
@@ -82,8 +85,9 @@ defmodule Selecto.Repo.Error do
   def http_status(_other), do: 500
 
   @spec http_payload(Error.t() | term()) :: map()
-  def http_payload(%Error{} = err) do
-    if http_status(err) == 500 do
+  def http_payload(%Error{code: code} = err) do
+    # Every other server error is hidden. This one tells the client not to repeat the write.
+    if http_status(err) == 500 and code != :transaction_outcome_unknown do
       %{error: %{code: "internal_error", message: "internal server error", details: %{}}}
     else
       %{
