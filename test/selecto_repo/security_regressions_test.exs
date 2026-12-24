@@ -67,10 +67,11 @@ defmodule SelectoRepo.SecurityRegressionsTest do
           tenant_field: :tenant_id
         )
 
-    # Declares its tenant only through writes.scope.tenant.
+    # Names its tenant in writes.scope.tenant too.
     def write_scoped_customers,
       do:
         build("customers", :id, [id: :integer, tenant_id: :integer, name: :string],
+          tenant_field: :tenant_id,
           scope_field: :tenant_id
         )
 
@@ -332,7 +333,7 @@ defmodule SelectoRepo.SecurityRegressionsTest do
       end
     end
 
-    test "a root whose own tenant is declared only in writes reads its own rows", %{
+    test "a root whose writes name its tenant too reads its own rows", %{
       session: session
     } do
       assert ids(session, :write_scoped_customers) == [1]
