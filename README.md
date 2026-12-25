@@ -22,6 +22,12 @@ Domain-governed repository, read-only shaped projections, and editable cones for
 
 `Selecto.Repo.Registry` describes how `rim/3` and `owned/3` combine domains, and how a related domain's `required_filters` and redactions apply.
 
+For an owned relationship, use the parent's primary key for writes.
+If reads match children by a unique code, declare `conflict_targets: [[:code]]`
+under `writes.operations.upsert`. A code reused across tenants does not
+qualify. A composite target containing the tenant cannot make the code
+unique on its own.
+
 ## What a write takes
 
 A map or list given for a scalar field, or a map as an element of an array of scalars, is refused with `:invalid_value` (422) before the first write, for the root and for every child, by `preview/1` too. Fields of type `:json`, `:jsonb` and `:map` take maps and lists, and an expression built with `SelectoUpdato.Mutation` is a value of any scalar field.

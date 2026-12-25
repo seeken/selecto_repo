@@ -128,7 +128,14 @@ defmodule SelectoRepo.ShapedRowsTest do
           customers: relation("customers", @customers),
           orders: relation("orders", @orders),
           lines: lines,
-          tags: relation("tags", id: :integer, tenant_id: :integer, label: :string)
+          tags: relation("tags", id: :integer, tenant_id: :integer, label: :string),
+          order_tags:
+            relation("order_tags",
+              id: :integer,
+              tenant_id: :integer,
+              order_id: :integer,
+              tag_id: :integer
+            )
         },
         joins: %{
           customer: %{type: :left, name: "customer"},
@@ -192,7 +199,10 @@ defmodule SelectoRepo.ShapedRowsTest do
             kind TEXT, from_day DATE)
           """,
           "TABLE tags (id INTEGER PRIMARY KEY, tenant_id INTEGER, label TEXT)",
-          "TABLE order_tags (order_id INTEGER, tag_id INTEGER)"
+          """
+          TABLE order_tags (id INTEGER PRIMARY KEY, tenant_id INTEGER, order_id INTEGER,
+            tag_id INTEGER)
+          """
         ],
         do: exec!(adapter, conn, "CREATE #{temporary} #{sql}")
 
@@ -212,7 +222,11 @@ defmodule SelectoRepo.ShapedRowsTest do
             (13, 9, 1, 'other tenant', 'good', '2026-01-01')
           """,
           "INSERT INTO tags VALUES (1, 7, 'red'), (2, 7, 'blue')",
-          "INSERT INTO order_tags VALUES (1, 1), (1, 2), (1, 2), (2, 1)"
+          # The last row is another tenant's, for an order and a tag of this one.
+          """
+          INSERT INTO order_tags VALUES (1, 7, 1, 1), (2, 7, 1, 2), (3, 7, 1, 2), (4, 7, 2, 1),
+            (5, 9, 2, 2)
+          """
         ],
         do: exec!(adapter, conn, sql)
 

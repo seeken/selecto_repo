@@ -240,7 +240,9 @@ defmodule SelectoRepo.OwnedAndReferencedSQLiteTest do
 
     rim(:option_choices, :discount_type,
       domain: :discount_types,
-      keys: [discount_type_id: :discount_type_id]
+      keys: [discount_type_id: :discount_type_id],
+      source_scope_key: :event_id,
+      target_scope_key: :event_id
     )
 
     owned(:option_groups, :choices,

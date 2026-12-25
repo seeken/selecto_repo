@@ -90,6 +90,13 @@ defmodule SelectoRepo.SecurityRegressionsTest do
           tenant_field: :tenant_id
         )
 
+    def code_orders do
+      put_in(orders(), [:writes, :operations, :upsert], %{
+        enabled: true,
+        conflict_targets: [[:code]]
+      })
+    end
+
     # The same table, with its tenant column left undeclared.
     def shared_orders,
       do:
@@ -144,7 +151,7 @@ defmodule SelectoRepo.SecurityRegressionsTest do
     domain(:shared_orders, &Domains.shared_orders/0)
     domain(:write_rim_orders, &Domains.orders/0)
     domain(:shared_write_rim_orders, &Domains.shared_orders/0)
-    domain(:code_orders, &Domains.orders/0)
+    domain(:code_orders, &Domains.code_orders/0)
     domain(:lines, &Domains.lines/0)
     domain(:single_lines, &Domains.lines/0)
     domain(:options, &Domains.options/0)
@@ -193,7 +200,7 @@ defmodule SelectoRepo.SecurityRegressionsTest do
           "CREATE TABLE customers (id INTEGER PRIMARY KEY, tenant_id INTEGER, name TEXT)",
           "CREATE TABLE countries (id INTEGER PRIMARY KEY, name TEXT)",
           """
-          CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, code TEXT,
+          CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER, code TEXT UNIQUE,
             status TEXT, customer_id INTEGER)
           """,
           """
@@ -688,6 +695,34 @@ defmodule SelectoRepo.SecurityRegressionsTest do
       # The link field stays outside the write boundary.
       assert {:error, %Error{code: :repo_field_not_updatable}} =
                Repo.prepare_update_cone(cone, %{"code" => "Z"}, session: session)
+    end
+
+    test "the parent code is a conflict target on its own" do
+      assert {:ok, domain} = Registry.resolve(ShopRegistry, :code_orders)
+      assert [:code] in SelectoUpdato.WriteContract.conflict_targets(domain, :upsert)
+    end
+
+    test "nested writes require the primary key and keep the parent tenant", %{
+      session: session,
+      conn: conn
+    } do
+      cone = cone!(session, :code_orders, 1, ~w(id code lines.id lines.sku))
+      edit = fn id -> %{"lines" => %{"update" => [%{"id" => id, "sku" => "SCREW"}]}} end
+
+      assert {:error, %Error{code: :repo_unknown_child_identity}} =
+               Repo.update_cone(cone, edit.(30), session: session)
+
+      # The nested writer currently binds children only to the primary key.
+      assert {:error, %Error{code: :invalid_domain, details: %{parent_key: :code}}} =
+               Repo.update_cone(cone, edit.(10), session: session)
+
+      assert %{rows: [["BOLT"], ["NUT"], ["SECRET"]]} =
+               exec!(conn, "SELECT sku FROM lines ORDER BY id")
+
+      by_id = cone!(session, :orders, 1, ~w(id code lines.id lines.sku))
+      assert {:ok, updated} = Repo.update_cone(by_id, edit.(10), session: session)
+      assert Enum.map(Cone.children(updated, :lines), & &1["sku"]) == ["SCREW", "NUT"]
+      assert %{rows: [["SECRET"]]} = exec!(conn, "SELECT sku FROM lines WHERE tenant_id = 9")
     end
 
     test "keep that field when it was selected", %{session: session} do
